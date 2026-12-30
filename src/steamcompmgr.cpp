@@ -3329,9 +3329,7 @@ static void paint_pipewire()
 
 	if ( oPipewireSequence )
 	{
-		vulkan_wait( *oPipewireSequence, true );
-
-		push_pipewire_buffer( s_pPipewireBuffer );
+		push_pipewire_buffer( s_pPipewireBuffer, *oPipewireSequence );
 		s_pPipewireBuffer = nullptr;
 	}
 }
@@ -3849,7 +3847,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		uint32_t drmCaptureFormat = DRM_FORMAT_INVALID;
 
 		if ( path.extension() == ".avif" )
-			drmCaptureFormat = vulkan_get_rgb10_capture_format();
+			drmCaptureFormat = vulkan_get_rgb10_capture_format( true );
 		else if ( path.extension() == ".png" )
 			drmCaptureFormat = DRM_FORMAT_XRGB8888;
 		else if ( path.extension() == ".bin" && path.stem().extension() == ".nv12" )

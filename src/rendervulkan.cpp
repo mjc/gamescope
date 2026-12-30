@@ -1689,6 +1689,22 @@ void CVulkanDevice::wait(uint64_t sequence, bool reset)
 		resetCmdBuffers(sequence);
 }
 
+void CVulkanDevice::waitSemaphore(uint64_t sequence)
+{
+	if (sequence <= m_completedSeqNo.load(std::memory_order_acquire))
+		return;
+
+	VkSemaphoreWaitInfo waitInfo = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+		.semaphoreCount = 1,
+		.pSemaphores = &m_scratchTimelineSemaphore,
+		.pValues = &sequence,
+	};
+
+	vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+	updateCompletedSeqNo( sequence );
+}
+
 void CVulkanDevice::waitIdle(bool reset)
 {
 	wait(m_submissionSeqNo, reset);
@@ -4127,7 +4143,7 @@ void vulkan_garbage_collect( void )
 	g_device.garbageCollect();
 }
 
-static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace )
+static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace, bool bMappable )
 {
 	for (auto& pTexture : pool)
 	{
@@ -4145,7 +4161,7 @@ static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_
 			pTexture = new CVulkanTexture();
 
 			CVulkanTexture::createFlags textureFlags;
-			textureFlags.bMappable = true;
+			textureFlags.bMappable = bMappable;
 			textureFlags.bTransferDst = true;
 			textureFlags.bStorage = true;
 			textureFlags.bSampled = true; // required for RGB-to-NV12 shader to sample this texture
@@ -4174,7 +4190,7 @@ static gamescope::Rc<CVulkanTexture> acquire_pooled_texture( auto& pool, uint32_
 
 gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace)
 {
-	auto texture = acquire_pooled_texture(g_output.pScreenshotTextures, width, height, exportable, drmFormat, colorspace);
+	auto texture = acquire_pooled_texture(g_output.pScreenshotTextures, width, height, exportable, drmFormat, colorspace, true);
 	if (!texture)
 		vk_log.errorf("Unable to acquire screenshot texture. Out of textures.");
 	return texture;
@@ -4182,7 +4198,7 @@ gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, 
 
 gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace)
 {
-	auto texture = acquire_pooled_texture(g_output.pCaptureTextures, width, height, exportable, drmFormat, colorspace);
+	auto texture = acquire_pooled_texture(g_output.pCaptureTextures, width, height, exportable, drmFormat, colorspace, false);
 	if (!texture)
 		vk_log.errorf("Unable to acquire capture texture. Out of textures.");
 	return texture;
@@ -4190,21 +4206,27 @@ gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uin
 
 // XRGB2101010 storage images are an optional Vulkan feature that NVIDIA hardware
 // doesn't support, and imageStore lands in XBGR order there, swapping R/B.
-uint32_t vulkan_get_rgb10_capture_format( void )
+uint32_t vulkan_get_rgb10_capture_format( bool bMappable )
 {
-	static uint32_t s_uFormat = []()
+	static auto s_uFormats = []()
 	{
-		// Pooled capture textures are mappable, hence linear-tiled.
 		VkFormatProperties props;
 		g_device.vk.GetPhysicalDeviceFormatProperties( g_device.physDev(), VK_FORMAT_A2R10G10B10_UNORM_PACK32, &props );
 		constexpr VkFormatFeatureFlags uNeeded = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-		if ( ( props.linearTilingFeatures & uNeeded ) == uNeeded )
-			return DRM_FORMAT_XRGB2101010;
 
-		vk_log.infof( "XRGB2101010 lacks linear storage/sampled support, capturing as XBGR2101010" );
-		return DRM_FORMAT_XBGR2101010;
+		uint32_t uOptimal = ( ( props.optimalTilingFeatures & uNeeded ) == uNeeded )
+			? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_XBGR2101010;
+		uint32_t uLinear = ( ( props.linearTilingFeatures & uNeeded ) == uNeeded )
+			? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_XBGR2101010;
+
+		if ( uOptimal != DRM_FORMAT_XRGB2101010 )
+			vk_log.infof( "XRGB2101010 lacks optimal storage/sampled support, capturing as XBGR2101010" );
+		if ( uLinear != DRM_FORMAT_XRGB2101010 )
+			vk_log.infof( "XRGB2101010 lacks linear storage/sampled support, mappable capture as XBGR2101010" );
+
+		return std::array<uint32_t, 2>{ uOptimal, uLinear };
 	}();
-	return s_uFormat;
+	return s_uFormats[ bMappable ? 1 : 0 ];
 }
 
 // Internal display's native brightness.
@@ -5167,6 +5189,11 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 void vulkan_wait( uint64_t ulSeqNo, bool bReset )
 {
 	return g_device.wait( ulSeqNo, bReset );
+}
+
+void vulkan_wait_semaphore( uint64_t ulSeqNo )
+{
+	g_device.waitSemaphore( ulSeqNo );
 }
 
 bool vulkan_has_drm_props()

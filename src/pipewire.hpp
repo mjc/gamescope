@@ -60,5 +60,5 @@ uint32_t get_pipewire_stream_node_id(void);
 struct pipewire_buffer *dequeue_pipewire_buffer(void);
 bool pipewire_is_streaming();
 void pipewire_destroy_buffer(struct pipewire_buffer *buffer);
-void push_pipewire_buffer(struct pipewire_buffer *buffer);
+void push_pipewire_buffer(struct pipewire_buffer *buffer, uint64_t ulGpuSeqNo = 0);
 void nudge_pipewire(void);

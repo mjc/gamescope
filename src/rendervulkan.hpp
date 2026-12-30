@@ -479,11 +479,12 @@ gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( stru
 
 std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
 void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+void vulkan_wait_semaphore( uint64_t ulSeqNo );
 gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc = false );
 bool vulkan_ensure_8bpc_output_images();
 gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
-uint32_t vulkan_get_rgb10_capture_format( void );
+uint32_t vulkan_get_rgb10_capture_format( bool bMappable = false );
 
 void vulkan_present_to_window( void );
 void vulkan_present_wait_shutdown( void );
@@ -864,6 +865,7 @@ public:
 	uint64_t submit( std::unique_ptr<CVulkanCmdBuffer> cmdBuf);
 	uint64_t submitInternal( CVulkanCmdBuffer* cmdBuf );
 	void wait(uint64_t sequence, bool reset = true);
+	void waitSemaphore(uint64_t sequence);
 	void waitIdle(bool reset = true);
 	void garbageCollect();
 	VkDescriptorSet descriptorSet( CVulkanCmdBuffer *pCmdBuffer );

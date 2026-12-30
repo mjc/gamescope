@@ -6,7 +6,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -21,10 +24,16 @@ static LogScope pwr_log("pipewire");
 static struct pipewire_state pipewire_state = { .stream_node_id = SPA_ID_INVALID };
 static int nudgePipe[2] = { -1, -1 };
 
+struct pending_pipewire_buffer {
+	struct pipewire_buffer *buffer;
+	uint64_t gpu_seqno;
+};
+
 // Pending buffer for PipeWire → steamcompmgr
 static std::atomic<struct pipewire_buffer *> out_buffer;
-// Pending buffer for steamcompmgr → PipeWire
-static std::atomic<struct pipewire_buffer *> in_buffer;
+// Pending buffers for steamcompmgr → PipeWire
+static std::mutex in_buffers_mutex;
+static std::deque<pending_pipewire_buffer> in_buffers;
 
 // Requested capture size
 static uint32_t s_nRequestedWidth;
@@ -58,8 +67,13 @@ static void destroy_buffer(struct pipewire_buffer *buffer) {
 	// We don't care about the result.
 	struct pipewire_buffer *buffer1 = buffer;
 	out_buffer.compare_exchange_strong(buffer1, nullptr);
-	struct pipewire_buffer *buffer2 = buffer;
-	in_buffer.compare_exchange_strong(buffer2, nullptr);
+	{
+		std::lock_guard<std::mutex> lock(in_buffers_mutex);
+		in_buffers.erase(
+			std::remove_if(in_buffers.begin(), in_buffers.end(),
+				[buffer](const pending_pipewire_buffer &entry) { return entry.buffer == buffer; }),
+			in_buffers.end());
+	}
 
 	delete buffer;
 }
@@ -297,11 +311,26 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 		}
 	}
 
-	struct pipewire_buffer *buffer = in_buffer.exchange(nullptr);
-	if (buffer != nullptr) {
+	while (true) {
+		pending_pipewire_buffer entry{ nullptr, 0 };
+		{
+			std::lock_guard<std::mutex> lock(in_buffers_mutex);
+			if (in_buffers.empty())
+				break;
+			entry = in_buffers.front();
+			in_buffers.pop_front();
+		}
+
+		struct pipewire_buffer *buffer = entry.buffer;
+		if (buffer == nullptr)
+			continue;
+
+		// Wait for the GPU capture pass on the PipeWire thread so steamcompmgr never stalls.
+		if (entry.gpu_seqno != 0)
+			vulkan_wait_semaphore(entry.gpu_seqno);
+
 		// We now completely own the buffer, it's no longer shared with the
 		// steamcompmgr thread.
-
 		buffer->copying = false;
 
 		if (buffer->buffer != nullptr) {
@@ -769,12 +798,11 @@ struct pipewire_buffer *dequeue_pipewire_buffer(void)
 	return out_buffer.exchange(nullptr);
 }
 
-void push_pipewire_buffer(struct pipewire_buffer *buffer)
+void push_pipewire_buffer(struct pipewire_buffer *buffer, uint64_t ulGpuSeqNo)
 {
-	struct pipewire_buffer *old = in_buffer.exchange(buffer);
-	if ( old != nullptr )
 	{
-		pwr_log.errorf_errno("push_pipewire_buffer: Already had a buffer?!");
+		std::lock_guard<std::mutex> lock(in_buffers_mutex);
+		in_buffers.push_back(pending_pipewire_buffer{ buffer, ulGpuSeqNo });
 	}
 	nudge_pipewire();
 }
