@@ -299,15 +299,33 @@ namespace gamescope
         libdecor_window_state m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
         std::vector<wl_output *> m_pOutputs;
         bool m_bNeedsDecorCommit = false;
+        bool m_bNeedsCommit = false;
         bool m_bUnmappedAwaitingConfigure = false;
         bool m_bToplevelStateReset = false;
         bool m_bHasAttachedBuffer = false;
+        bool m_bBufferScaleSet = false;
         uint32_t m_uFractionalScale = 120;
         bool m_bHasRecievedScale = false;
 
         std::optional<WaylandPlaneColorState> m_ColorState{};
+        std::optional<GamescopeAppTextureColorspace> m_oFrogColorspace{};
         float m_flPreviousSaturationScale = 1.0f;
         wp_image_description_v1 *m_pCurrentImageDescription = nullptr;
+
+        struct CachedViewportSource
+        {
+            wl_fixed_t x, y, w, h;
+            bool operator==( const CachedViewportSource & ) const = default;
+        };
+        struct CachedIntPair
+        {
+            int32_t a, b;
+            bool operator==( const CachedIntPair & ) const = default;
+        };
+        std::optional<CachedViewportSource> m_oViewportSrc;
+        std::optional<CachedIntPair> m_oViewportDst;
+        std::optional<CachedIntPair> m_oSubsurfacePos;
+        std::optional<bool> m_oOpaque;
 
         std::mutex m_PlaneStateLock;
         std::optional<WaylandPlaneState> m_oCurrentPlaneState;
@@ -1127,11 +1145,20 @@ namespace gamescope
                 bool bNeedsBacking = true;
                 if ( pFrameInfo->layers.count() >= 1 )
                 {
-                    if ( pFrameInfo->layers.get( 0 ).isScreenSize() &&
-                         close_enough( pFrameInfo->layers.get( 0 ).offset.x, 0.0f ) &&
-                         close_enough( pFrameInfo->layers.get( 0 ).offset.y, 0.0f ) &&
-                         !pFrameInfo->layers.get( 0 ).hasAlpha() )
-                        bNeedsBacking = false;
+                    const FrameInfo_t::Layer_t &baseLayer = pFrameInfo->layers.get( 0 );
+                    if ( baseLayer.tex != nullptr &&
+                         baseLayer.opacity >= 1.0f &&
+                         !baseLayer.hasAlpha() )
+                    {
+                        const int32_t nDestX = int32_t( -baseLayer.offset.x );
+                        const int32_t nDestY = int32_t( -baseLayer.offset.y );
+                        const int32_t nDstWidth = int32_t( ceil( baseLayer.tex->width() / double( baseLayer.scale.x ) ) );
+                        const int32_t nDstHeight = int32_t( ceil( baseLayer.tex->height() / double( baseLayer.scale.y ) ) );
+                        if ( nDestX <= 0 && nDestY <= 0 &&
+                             nDestX + nDstWidth >= int32_t( g_nOutputWidth ) &&
+                             nDestY + nDstHeight >= int32_t( g_nOutputHeight ) )
+                            bNeedsBacking = false;
+                    }
                 }
 
                 uint32_t uCurrentPlane = 0;
@@ -1575,86 +1602,127 @@ namespace gamescope
                         }
                         m_pCurrentImageDescription = wp_image_description_creator_params_v1_create( pParams );
                     }
-                }
 
-                if ( m_pCurrentImageDescription )
-                {
-                    wp_color_management_surface_v1_set_image_description( m_pWPColorManagedSurface, m_pCurrentImageDescription, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL );
-                }
-                else
-                {
-                    wp_color_management_surface_v1_unset_image_description( m_pWPColorManagedSurface );
+                    if ( m_pCurrentImageDescription )
+                    {
+                        wp_color_management_surface_v1_set_image_description( m_pWPColorManagedSurface, m_pCurrentImageDescription, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL );
+                    }
+                    else
+                    {
+                        wp_color_management_surface_v1_unset_image_description( m_pWPColorManagedSurface );
+                    }
                 }
             }
             else if ( m_pFrogColorManagedSurface )
             {
-                frog_color_managed_surface_set_render_intent( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_RENDER_INTENT_PERCEPTUAL );
-                switch ( oState->eColorspace )
+                if ( !m_oFrogColorspace || *m_oFrogColorspace != oState->eColorspace )
                 {
-                    default:
-                    case GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU:
-                        frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_UNDEFINED );
-                        frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_UNDEFINED );
-                        break;
-                    case GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR:
-                    case GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB:
-                        frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC709 );
-                        frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_GAMMA_22 );
-                        break;
-                    case GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ:
-                        frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC2020 );
-                        frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_ST2084_PQ );
-                        break;
-                    case GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB:
-                        frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC709 );
-                        frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_SCRGB_LINEAR );
-                        break;
+                    m_oFrogColorspace = oState->eColorspace;
+                    frog_color_managed_surface_set_render_intent( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_RENDER_INTENT_PERCEPTUAL );
+                    switch ( oState->eColorspace )
+                    {
+                        default:
+                        case GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU:
+                            frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_UNDEFINED );
+                            frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_UNDEFINED );
+                            break;
+                        case GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR:
+                        case GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB:
+                            frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC709 );
+                            frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_GAMMA_22 );
+                            break;
+                        case GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ:
+                            frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC2020 );
+                            frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_ST2084_PQ );
+                            break;
+                        case GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB:
+                            frog_color_managed_surface_set_known_container_color_volume( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_PRIMARIES_REC709 );
+                            frog_color_managed_surface_set_known_transfer_function( m_pFrogColorManagedSurface, FROG_COLOR_MANAGED_SURFACE_TRANSFER_FUNCTION_SCRGB_LINEAR );
+                            break;
+                    }
                 }
             }
 
             // Fraction with denominator of 120 per. spec
             const uint32_t uScale = oState->uFractionalScale;
 
-            wp_viewport_set_source(
-                m_pViewport,
+            const CachedViewportSource viewportSrc{
                 wl_fixed_from_double( oState->flSrcX ),
                 wl_fixed_from_double( oState->flSrcY ),
                 wl_fixed_from_double( oState->flSrcWidth ),
-                wl_fixed_from_double( oState->flSrcHeight ) );
-            wp_viewport_set_destination(
-                m_pViewport,
-                WaylandScaleToLogical( oState->nDstWidth, uScale ),
-                WaylandScaleToLogical( oState->nDstHeight, uScale ) );
+                wl_fixed_from_double( oState->flSrcHeight ),
+            };
+            if ( !m_oViewportSrc || *m_oViewportSrc != viewportSrc )
+            {
+                m_oViewportSrc = viewportSrc;
+                wp_viewport_set_source( m_pViewport, viewportSrc.x, viewportSrc.y, viewportSrc.w, viewportSrc.h );
+            }
+
+            const CachedIntPair viewportDst{
+                int32_t( WaylandScaleToLogical( oState->nDstWidth, uScale ) ),
+                int32_t( WaylandScaleToLogical( oState->nDstHeight, uScale ) ),
+            };
+            if ( !m_oViewportDst || *m_oViewportDst != viewportDst )
+            {
+                m_oViewportDst = viewportDst;
+                wp_viewport_set_destination( m_pViewport, viewportDst.a, viewportDst.b );
+            }
 
             if ( m_pSubsurface )
             {
-                wl_subsurface_set_position(
-                    m_pSubsurface,
-                    WaylandScaleToLogical( oState->nDestX, uScale ),
-                    WaylandScaleToLogical( oState->nDestY, uScale ) );
+                const CachedIntPair subsurfacePos{
+                    int32_t( WaylandScaleToLogical( oState->nDestX, uScale ) ),
+                    int32_t( WaylandScaleToLogical( oState->nDestY, uScale ) ),
+                };
+                if ( !m_oSubsurfacePos || *m_oSubsurfacePos != subsurfacePos )
+                {
+                    m_oSubsurfacePos = subsurfacePos;
+                    wl_subsurface_set_position( m_pSubsurface, subsurfacePos.a, subsurfacePos.b );
+                }
             }
             // The x/y here does nothing? Why? What is it for...
             // Use the subsurface set_position thing instead.
             if ( m_pFrame && m_bUnmappedAwaitingConfigure )
+            {
+                m_bNeedsCommit = true;
                 return;
+            }
 
             m_bHasAttachedBuffer = true;
+            m_bNeedsCommit = true;
 
             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
-            wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
-            wl_surface_set_buffer_scale( m_pSurface, 1 );
+            if ( !m_oOpaque || *m_oOpaque != oState->bOpaque )
+            {
+                m_oOpaque = oState->bOpaque;
+                wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
+            }
+            if ( !m_bBufferScaleSet )
+            {
+                m_bBufferScaleSet = true;
+                wl_surface_set_buffer_scale( m_pSurface, 1 );
+            }
         }
         else
         {
+            if ( !m_bHasAttachedBuffer )
+                return;
+
             // Attaching NULL only unmaps (and so requires a new configure) if a buffer was mapped.
-            if ( m_pFrame && m_bHasAttachedBuffer )
+            if ( m_pFrame )
             {
                 m_bUnmappedAwaitingConfigure = true;
                 m_bToplevelStateReset = true;
             }
 
             m_bHasAttachedBuffer = false;
+            m_bNeedsCommit = true;
+            m_oViewportSrc.reset();
+            m_oViewportDst.reset();
+            m_oSubsurfacePos.reset();
+            m_oOpaque.reset();
+            m_bBufferScaleSet = false;
 
             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
@@ -1673,12 +1741,16 @@ namespace gamescope
 
     void CWaylandPlane::Commit()
     {
+        if ( !m_bNeedsCommit && !m_bNeedsDecorCommit )
+            return;
+
         if ( m_bNeedsDecorCommit )
         {
             CommitLibDecor( nullptr );
             m_bNeedsDecorCommit = false;
         }
 
+        m_bNeedsCommit = false;
         wl_surface_commit( m_pSurface );
 
         // Unmapping resets the toplevel, so restore it before the next initial commit.
@@ -2970,8 +3042,15 @@ namespace gamescope
                 abort();
             }
 
-            // Reading also queues releases and presentation feedback for steamcompmgr.
-            nudge_steamcompmgr();
+            // Only nudge steamcompmgr when the default display queue actually received events.
+            if ( wl_display_prepare_read( m_pBackend->GetDisplay() ) == 0 )
+            {
+                wl_display_cancel_read( m_pBackend->GetDisplay() );
+            }
+            else if ( errno == EAGAIN )
+            {
+                nudge_steamcompmgr();
+            }
         }
     }
 

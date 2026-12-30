@@ -138,6 +138,16 @@ struct drm_t {
 	std::shared_ptr<gamescope::BackendBlob> regamma_lut;
 	std::shared_ptr<gamescope::BackendBlob> regamma_fix_lut;
 
+	struct drm_color_mgmt_cache_t {
+		uint32_t serial = 0;
+		std::shared_ptr<gamescope::BackendBlob> lut3d_id[ EOTF_Count ];
+		std::shared_ptr<gamescope::BackendBlob> shaperlut_id[ EOTF_Count ];
+		std::shared_ptr<gamescope::BackendBlob> lut3d_colorop_id[ EOTF_Count ];
+		std::shared_ptr<gamescope::BackendBlob> shaperlut_colorop_id[ EOTF_Count ];
+		std::shared_ptr<gamescope::BackendBlob> encoded_gain_ctm_id[ EOTF_Count ];
+		bool encoded_gain_ctm_checked[ EOTF_Count ] = {};
+	} color_mgmt_cache;
+
 	struct drm_state_t {
 		std::shared_ptr<gamescope::BackendBlob> mode_id;
 		uint32_t color_mgmt_serial;
@@ -717,6 +727,11 @@ extern std::string g_reshade_effect;
 #endif
 
 bool drm_update_color_mgmt(struct drm_t *drm);
+static gamescope::BackendBlob *drm_get_shaperlut_blob( struct drm_t *drm, uint32_t uEOTF );
+static gamescope::BackendBlob *drm_get_lut3d_blob( struct drm_t *drm, uint32_t uEOTF );
+static gamescope::BackendBlob *drm_get_shaperlut_colorop_blob( struct drm_t *drm, uint32_t uEOTF );
+static gamescope::BackendBlob *drm_get_lut3d_colorop_blob( struct drm_t *drm, uint32_t uEOTF );
+static gamescope::BackendBlob *drm_get_encoded_gain_ctm_blob( struct drm_t *drm, uint32_t uEOTF );
 bool drm_supports_color_mgmt(struct drm_t *drm);
 bool drm_supports_color_pipeline(struct drm_t *drm);
 bool drm_set_connector( struct drm_t *drm, gamescope::CDRMConnector *conn );
@@ -2076,6 +2091,7 @@ void finish_drm(struct drm_t *drm)
 	drm->srgb_eotf_luts.clear();
 	drm->regamma_lut = nullptr;
 	drm->regamma_fix_lut = nullptr;
+	drm->color_mgmt_cache = drm_t::drm_color_mgmt_cache_t{};
 	drm->current = drm_t::drm_state_t{};
 	drm->pending = drm_t::drm_state_t{};
 	drm->planes.clear();
@@ -2443,13 +2459,13 @@ static inline amdgpu_transfer_function inverse_tf(amdgpu_transfer_function tf)
 	}
 }
 
-static void drm_set_colorop_curve( drmModeAtomicReq *req, gamescope::CDRMColorOp *pColorOp, std::optional<gamescope::EDRMColorOpCurve> oCurve )
+static void drm_set_colorop_curve( drmModeAtomicReq *req, gamescope::CDRMColorOp *pColorOp, std::optional<gamescope::EDRMColorOpCurve> oCurve, bool bForce )
 {
 	std::optional<uint64_t> oValue = oCurve ? pColorOp->GetCurveValue( *oCurve ) : std::nullopt;
 
-	pColorOp->GetProperties().BYPASS->SetPendingValue( req, oValue ? 0 : 1, true );
+	pColorOp->GetProperties().BYPASS->SetPendingValue( req, oValue ? 0 : 1, bForce );
 	if ( oValue )
-		pColorOp->GetProperties().CURVE_1D_TYPE->SetPendingValue( req, *oValue, true );
+		pColorOp->GetProperties().CURVE_1D_TYPE->SetPendingValue( req, *oValue, bForce );
 }
 
 static bool drm_property_changed( const std::optional<gamescope::CDRMAtomicProperty> &oProperty )
@@ -3732,12 +3748,12 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 
 			if ( ( ( uColorNeed & k_ColorNeedFixedMatrix ) && ( cv_drm_debug_disable_color_encoding || cv_drm_debug_disable_color_range ) ) ||
 			     ( ( uColorNeed & k_ColorNeedCTM ) && !bFullColorPipeline ) ||
-			     ( ( uColorNeed & k_ColorNeedEncodedGain ) && !drm->pending.encoded_gain_ctm_id[ uEOTF ] ) ||
+			     ( ( uColorNeed & k_ColorNeedEncodedGain ) && !drm_get_encoded_gain_ctm_blob( drm, uEOTF ) ) ||
 			     ( ( uColorNeed & k_ColorNeedBlendDecode ) && !cv_drm_debug_disable_regamma_tf &&
 			       !drm_get_crtc_regamma_curve( drm ) && !drm->srgb_gamma_lut &&
 			       !( drm_get_crtc_regamma_lut( drm ) && drm_build_regamma_luts( drm, drm->pCRTC->GetColorPipeline() ) ) ) ||
 			     ( ( uColorNeed & k_ColorNeedLuts ) && !cv_drm_debug_disable_shaper_and_3dlut &&
-			       ( !drm->pending.shaperlut_colorop_id[ uEOTF ] || !drm->pending.lut3d_colorop_id[ uEOTF ] ) ) )
+			       ( !drm_get_shaperlut_colorop_blob( drm, uEOTF ) || !drm_get_lut3d_colorop_blob( drm, uEOTF ) ) ) )
 			{
 				drm_log.debugf( "drm_prepare_liftoff: layer %d cannot be color managed at scanout", i );
 				return -EINVAL;
@@ -3895,9 +3911,12 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					bool bUseShaperAnd3DLUT = !cv_drm_debug_disable_shaper_and_3dlut;
 					if ( bUseShaperAnd3DLUT )
 					{
-						liftoff_layer_set_property( drm->lo_layers[ i ], "AMD_PLANE_SHAPER_LUT", drm->pending.shaperlut_id[ ColorSpaceToEOTFIndex( entry.layerState[i].colorspace ) ]->GetBlobValue() );
+						const uint32_t uEOTF = ColorSpaceToEOTFIndex( entry.layerState[i].colorspace );
+						gamescope::BackendBlob *pShaperBlob = drm_get_shaperlut_blob( drm, uEOTF );
+						gamescope::BackendBlob *pLut3DBlob = drm_get_lut3d_blob( drm, uEOTF );
+						liftoff_layer_set_property( drm->lo_layers[ i ], "AMD_PLANE_SHAPER_LUT", pShaperBlob ? pShaperBlob->GetBlobValue() : 0 );
 						liftoff_layer_set_property( drm->lo_layers[ i ], "AMD_PLANE_SHAPER_TF", shaper_tf );
-						liftoff_layer_set_property( drm->lo_layers[ i ], "AMD_PLANE_LUT3D", drm->pending.lut3d_id[ ColorSpaceToEOTFIndex( entry.layerState[i].colorspace ) ]->GetBlobValue() );
+						liftoff_layer_set_property( drm->lo_layers[ i ], "AMD_PLANE_LUT3D", pLut3DBlob ? pLut3DBlob->GetBlobValue() : 0 );
 						// Josh: See shaders/colorimetry.h colorspace_blend_tf if you have questions as to why we start doing sRGB for BLEND_TF despite potentially working in Gamma 2.2 space prior.
 					}
 					else
@@ -4009,7 +4028,7 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 				if ( uColorNeed == 0 )
 				{
 					if ( pPlane->GetProperties().COLOR_PIPELINE )
-						pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, 0, true );
+						pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, 0, needs_modeset );
 					bColorOpsChanged |= drm_property_changed( pPlane->GetProperties().COLOR_PIPELINE );
 					break;
 				}
@@ -4022,7 +4041,8 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 				}
 
 				gamescope::CDRMColorPipeline *p = pPlane->GetColorPipeline();
-				pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, p->uId, true );
+				pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, p->uId, needs_modeset );
+				const bool bForceOps = needs_modeset || drm_property_changed( pPlane->GetProperties().COLOR_PIPELINE );
 
 				const bool bLuts = ( uColorNeed & k_ColorNeedLuts ) != 0;
 				for ( std::unique_ptr<gamescope::CDRMColorOp> &pColorOp : p->ops )
@@ -4035,24 +4055,24 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					     ( bLuts && ( pOp == p->pDegammaCurve || pOp == p->pShaperCurve || pOp == p->pShaperLut || pOp == p->pLut3D ) ) )
 						continue;
 
-					pOp->GetProperties().BYPASS->SetPendingValue( drm->req, 1, true );
+					pOp->GetProperties().BYPASS->SetPendingValue( drm->req, 1, bForceOps );
 				}
 
 				if ( uColorNeed & k_ColorNeedFixedMatrix )
 				{
-					p->pFixedMatrix->GetProperties().BYPASS->SetPendingValue( drm->req, 0, true );
-					p->pFixedMatrix->GetProperties().FIXED_MATRIX_TYPE->SetPendingValue( drm->req, *p->pFixedMatrix->GetFixedMatrixValue( entry.layerState[i].coloropFM ), true );
+					p->pFixedMatrix->GetProperties().BYPASS->SetPendingValue( drm->req, 0, bForceOps );
+					p->pFixedMatrix->GetProperties().FIXED_MATRIX_TYPE->SetPendingValue( drm->req, *p->pFixedMatrix->GetFixedMatrixValue( entry.layerState[i].coloropFM ), bForceOps );
 				}
 
 				if ( uColorNeed & k_ColorNeedCTM )
 				{
-					p->pCTM->GetProperties().BYPASS->SetPendingValue( drm->req, 0, true );
-					p->pCTM->GetProperties().DATA->SetPendingValue( drm->req, frameInfo->layers.get( i ).ctm->GetBlobValue(), true );
+					p->pCTM->GetProperties().BYPASS->SetPendingValue( drm->req, 0, bForceOps );
+					p->pCTM->GetProperties().DATA->SetPendingValue( drm->req, frameInfo->layers.get( i ).ctm->GetBlobValue(), bForceOps );
 				}
 				else if ( uColorNeed & k_ColorNeedEncodedGain )
 				{
-					p->pCTM->GetProperties().BYPASS->SetPendingValue( drm->req, 0, true );
-					p->pCTM->GetProperties().DATA->SetPendingValue( drm->req, drm->pending.encoded_gain_ctm_id[ ColorSpaceToEOTFIndex( entry.layerState[i].colorspace ) ]->GetBlobValue(), true );
+					p->pCTM->GetProperties().BYPASS->SetPendingValue( drm->req, 0, bForceOps );
+					p->pCTM->GetProperties().DATA->SetPendingValue( drm->req, drm_get_encoded_gain_ctm_blob( drm, ColorSpaceToEOTFIndex( entry.layerState[i].colorspace ) )->GetBlobValue(), bForceOps );
 				}
 
 				if ( bLuts )
@@ -4068,26 +4088,26 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					}
 
 					bool bUseDegamma = !cv_drm_debug_disable_degamma_tf;
-					drm_set_colorop_curve( drm->req, p->pDegammaCurve, bUseDegamma ? degamma_tf : std::nullopt );
+					drm_set_colorop_curve( drm->req, p->pDegammaCurve, bUseDegamma ? degamma_tf : std::nullopt, bForceOps );
 
-					const gamescope::BackendBlob *pShaperLutBlob = drm->pending.shaperlut_colorop_id[ ColorSpaceToEOTFIndex( colorspace ) ].get();
-					const gamescope::BackendBlob *pLut3DBlob = drm->pending.lut3d_colorop_id[ ColorSpaceToEOTFIndex( colorspace ) ].get();
+					const gamescope::BackendBlob *pShaperLutBlob = drm_get_shaperlut_colorop_blob( drm, ColorSpaceToEOTFIndex( colorspace ) );
+					const gamescope::BackendBlob *pLut3DBlob = drm_get_lut3d_colorop_blob( drm, ColorSpaceToEOTFIndex( colorspace ) );
 
 					bool bUseShaperAnd3DLUT = !cv_drm_debug_disable_shaper_and_3dlut && pShaperLutBlob && pLut3DBlob;
-					drm_set_colorop_curve( drm->req, p->pShaperCurve, bUseShaperAnd3DLUT ? shaper_tf : std::nullopt );
+					drm_set_colorop_curve( drm->req, p->pShaperCurve, bUseShaperAnd3DLUT ? shaper_tf : std::nullopt, bForceOps );
 
 					if ( bUseShaperAnd3DLUT )
 					{
-						p->pShaperLut->GetProperties().BYPASS->SetPendingValue( drm->req, 0, true );
-						p->pShaperLut->GetProperties().DATA->SetPendingValue( drm->req, pShaperLutBlob->GetBlobValue(), true );
+						p->pShaperLut->GetProperties().BYPASS->SetPendingValue( drm->req, 0, bForceOps );
+						p->pShaperLut->GetProperties().DATA->SetPendingValue( drm->req, pShaperLutBlob->GetBlobValue(), bForceOps );
 
-						p->pLut3D->GetProperties().BYPASS->SetPendingValue( drm->req, 0, true );
-						p->pLut3D->GetProperties().DATA->SetPendingValue( drm->req, pLut3DBlob->GetBlobValue(), true );
+						p->pLut3D->GetProperties().BYPASS->SetPendingValue( drm->req, 0, bForceOps );
+						p->pLut3D->GetProperties().DATA->SetPendingValue( drm->req, pLut3DBlob->GetBlobValue(), bForceOps );
 					}
 					else
 					{
-						p->pShaperLut->GetProperties().BYPASS->SetPendingValue( drm->req, 1, true );
-						p->pLut3D->GetProperties().BYPASS->SetPendingValue( drm->req, 1, true );
+						p->pShaperLut->GetProperties().BYPASS->SetPendingValue( drm->req, 1, bForceOps );
+						p->pLut3D->GetProperties().BYPASS->SetPendingValue( drm->req, 1, bForceOps );
 					}
 				}
 
@@ -4098,14 +4118,14 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 						: gamescope::EDRMColorOpCurve::SRGB_EOTF;
 					if ( p->pBlendCurve )
 					{
-						drm_set_colorop_curve( drm->req, p->pBlendCurve, !cv_drm_debug_disable_blend_tf ? blend_tf : std::nullopt );
+						drm_set_colorop_curve( drm->req, p->pBlendCurve, !cv_drm_debug_disable_blend_tf ? blend_tf : std::nullopt, bForceOps );
 					}
 					else
 					{
 						gamescope::BackendBlob *pDecode = !cv_drm_debug_disable_blend_tf ? drm_get_srgb_eotf_lut( drm, p->pBlendLut->GetSize() ) : nullptr;
-						p->pBlendLut->GetProperties().BYPASS->SetPendingValue( drm->req, pDecode ? 0 : 1, true );
+						p->pBlendLut->GetProperties().BYPASS->SetPendingValue( drm->req, pDecode ? 0 : 1, bForceOps );
 						if ( pDecode )
-							p->pBlendLut->GetProperties().DATA->SetPendingValue( drm->req, pDecode->GetBlobValue(), true );
+							p->pBlendLut->GetProperties().DATA->SetPendingValue( drm->req, pDecode->GetBlobValue(), bForceOps );
 					}
 				}
 
@@ -4267,7 +4287,7 @@ static gamescope::BackendBlob *drm_get_crtc_lut3d( struct drm_t *drm, const stru
 	if ( !oEOTF || !g_ColorMgmtLuts[ *oEOTF ].bShaperIdentity )
 		return nullptr;
 
-	return drm->pending.lut3d_colorop_id[ *oEOTF ].get();
+	return drm_get_lut3d_colorop_blob( drm, *oEOTF );
 }
 
 // Whether a composite can stop at blending and leave the rest to the CRTC LUTs, as scanout does.
@@ -4557,26 +4577,27 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 			const bool bRegammaLut = p && p->pRegammaLut && !cv_drm_debug_disable_regamma_tf &&
 				drm->pending.output_tf == AMDGPU_TRANSFER_FUNCTION_SRGB_EOTF && drm_build_regamma_luts( drm, p );
 
-			drm->pCRTC->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, pActive || bRegammaLut ? p->uId : 0lu, true );
+			drm->pCRTC->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, pActive || bRegammaLut ? p->uId : 0lu, bForceInRequest );
 			if ( pActive || bRegammaLut )
 			{
+				const bool bForceOps = bForceInRequest || drm_property_changed( drm->pCRTC->GetProperties().COLOR_PIPELINE );
 				for ( std::unique_ptr<gamescope::CDRMColorOp> &pColorOp : p->ops )
 				{
 					const bool bOn = pColorOp.get() == pActive ||
 						( bRegammaLut && ( pColorOp.get() == p->pRegammaLut || ( pColorOp.get() == p->pRegammaFixLut && drm->regamma_fix_lut ) ) );
-					pColorOp->GetProperties().BYPASS->SetPendingValue( drm->req, bOn ? 0 : 1, true );
+					pColorOp->GetProperties().BYPASS->SetPendingValue( drm->req, bOn ? 0 : 1, bForceOps );
 				}
 
 				if ( pLut3D )
-					p->pLut3D->GetProperties().DATA->SetPendingValue( drm->req, pLut3D->GetBlobValue(), true );
+					p->pLut3D->GetProperties().DATA->SetPendingValue( drm->req, pLut3D->GetBlobValue(), bForceOps );
 				else if ( oRegamma )
-					drm_set_colorop_curve( drm->req, p->pRegammaCurve, oRegamma );
+					drm_set_colorop_curve( drm->req, p->pRegammaCurve, oRegamma, bForceOps );
 
 				if ( bRegammaLut )
 				{
-					p->pRegammaLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_lut->GetBlobValue(), true );
+					p->pRegammaLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_lut->GetBlobValue(), bForceOps );
 					if ( drm->regamma_fix_lut )
-						p->pRegammaFixLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_fix_lut->GetBlobValue(), true );
+						p->pRegammaFixLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_fix_lut->GetBlobValue(), bForceOps );
 				}
 			}
 		}
@@ -4726,45 +4747,79 @@ static std::array<uint32_t, N> lut_convert_16bit_to_32bit( const uint16_t (&lut)
 	return out;
 }
 
-bool drm_update_color_mgmt(struct drm_t *drm)
+static void drm_sync_color_mgmt_cache( struct drm_t *drm )
 {
-	if ( !drm_supports_color_mgmt( drm ) && !g_bSupportsColorPipeline )
-		return true;
-
-	if ( g_ColorMgmt.serial == drm->current.color_mgmt_serial )
-		return true;
-
-	drm->pending.color_mgmt_serial = g_ColorMgmt.serial;
-
-	for ( uint32_t i = 0; i < EOTF_Count; i++ )
+	if ( g_ColorMgmt.serial != drm->color_mgmt_cache.serial )
 	{
-		drm->pending.shaperlut_id[ i ] = 0;
-		drm->pending.lut3d_id[ i ] = 0;
-		drm->pending.shaperlut_colorop_id[ i ] = 0;
-		drm->pending.lut3d_colorop_id[ i ] = 0;
-		drm->pending.encoded_gain_ctm_id[ i ] = 0;
+		drm->color_mgmt_cache = drm_t::drm_color_mgmt_cache_t{};
+		drm->color_mgmt_cache.serial = g_ColorMgmt.serial;
 	}
+}
 
-	for ( uint32_t i = 0; i < EOTF_Count; i++ )
+static gamescope::BackendBlob *drm_get_shaperlut_blob( struct drm_t *drm, uint32_t uEOTF )
+{
+	drm_sync_color_mgmt_cache( drm );
+	if ( !g_ColorMgmtLuts[ uEOTF ].HasLuts() || !drm_supports_color_mgmt( drm ) )
+		return nullptr;
+
+	if ( !drm->color_mgmt_cache.shaperlut_id[ uEOTF ] )
+		drm->color_mgmt_cache.shaperlut_id[ uEOTF ] = GetBackend()->CreateBackendBlob( g_ColorMgmtLuts[ uEOTF ].lut1d );
+
+	drm->pending.shaperlut_id[ uEOTF ] = drm->color_mgmt_cache.shaperlut_id[ uEOTF ];
+	return drm->pending.shaperlut_id[ uEOTF ].get();
+}
+
+static gamescope::BackendBlob *drm_get_lut3d_blob( struct drm_t *drm, uint32_t uEOTF )
+{
+	drm_sync_color_mgmt_cache( drm );
+	if ( !g_ColorMgmtLuts[ uEOTF ].HasLuts() || !drm_supports_color_mgmt( drm ) )
+		return nullptr;
+
+	if ( !drm->color_mgmt_cache.lut3d_id[ uEOTF ] )
+		drm->color_mgmt_cache.lut3d_id[ uEOTF ] = GetBackend()->CreateBackendBlob( g_ColorMgmtLuts[ uEOTF ].lut3d );
+
+	drm->pending.lut3d_id[ uEOTF ] = drm->color_mgmt_cache.lut3d_id[ uEOTF ];
+	return drm->pending.lut3d_id[ uEOTF ].get();
+}
+
+static gamescope::BackendBlob *drm_get_shaperlut_colorop_blob( struct drm_t *drm, uint32_t uEOTF )
+{
+	drm_sync_color_mgmt_cache( drm );
+	if ( !g_ColorMgmtLuts[ uEOTF ].HasLuts() || !drm_supports_color_pipeline( drm ) )
+		return nullptr;
+
+	if ( !drm->color_mgmt_cache.shaperlut_colorop_id[ uEOTF ] )
+		drm->color_mgmt_cache.shaperlut_colorop_id[ uEOTF ] = GetBackend()->CreateBackendBlob( lut_convert_16bit_to_32bit( g_ColorMgmtLuts[ uEOTF ].lut1d ) );
+
+	drm->pending.shaperlut_colorop_id[ uEOTF ] = drm->color_mgmt_cache.shaperlut_colorop_id[ uEOTF ];
+	return drm->pending.shaperlut_colorop_id[ uEOTF ].get();
+}
+
+static gamescope::BackendBlob *drm_get_lut3d_colorop_blob( struct drm_t *drm, uint32_t uEOTF )
+{
+	drm_sync_color_mgmt_cache( drm );
+	if ( !g_ColorMgmtLuts[ uEOTF ].HasLuts() || ( !drm_supports_color_pipeline( drm ) && !g_bSupportsCRTCColorPipeline ) )
+		return nullptr;
+
+	if ( !drm->color_mgmt_cache.lut3d_colorop_id[ uEOTF ] )
+		drm->color_mgmt_cache.lut3d_colorop_id[ uEOTF ] = GetBackend()->CreateBackendBlob( lut_convert_16bit_to_32bit( g_ColorMgmtLuts[ uEOTF ].lut3d ) );
+
+	drm->pending.lut3d_colorop_id[ uEOTF ] = drm->color_mgmt_cache.lut3d_colorop_id[ uEOTF ];
+	return drm->pending.lut3d_colorop_id[ uEOTF ].get();
+}
+
+static gamescope::BackendBlob *drm_get_encoded_gain_ctm_blob( struct drm_t *drm, uint32_t uEOTF )
+{
+	drm_sync_color_mgmt_cache( drm );
+	if ( !g_ColorMgmtLuts[ uEOTF ].HasLuts() || drm_supports_color_pipeline( drm ) || !g_bSupportsColorPipeline )
+		return nullptr;
+
+	if ( !drm->color_mgmt_cache.encoded_gain_ctm_checked[ uEOTF ] )
 	{
-		if ( !g_ColorMgmtLuts[i].HasLuts() )
-			continue;
-
-		if ( drm_supports_color_mgmt( drm ) )
+		drm->color_mgmt_cache.encoded_gain_ctm_checked[ uEOTF ] = true;
+		if ( g_ColorMgmtLuts[ uEOTF ].vScanoutGain != glm::vec3( 1.0f ) )
 		{
-			drm->pending.shaperlut_id[ i ] = GetBackend()->CreateBackendBlob( g_ColorMgmtLuts[i].lut1d );
-			drm->pending.lut3d_id[ i ] = GetBackend()->CreateBackendBlob( g_ColorMgmtLuts[i].lut3d );
-		}
-
-		if ( drm_supports_color_pipeline( drm ) )
-			drm->pending.shaperlut_colorop_id[ i ] = GetBackend()->CreateBackendBlob( lut_convert_16bit_to_32bit( g_ColorMgmtLuts[i].lut1d ) );
-
-		if ( drm_supports_color_pipeline( drm ) || g_bSupportsCRTCColorPipeline )
-			drm->pending.lut3d_colorop_id[ i ] = GetBackend()->CreateBackendBlob( lut_convert_16bit_to_32bit( g_ColorMgmtLuts[i].lut3d ) );
-
-		if ( !drm_supports_color_pipeline( drm ) && g_bSupportsColorPipeline && g_ColorMgmtLuts[i].vScanoutGain != glm::vec3( 1.0f ) )
-		{
-			glm::vec3 vGain = g_ColorMgmtLuts[i].vScanoutGain;
+			glm::vec3 vGain = g_ColorMgmtLuts[ uEOTF ].vScanoutGain;
 			for ( int c = 0; c < 3; c++ )
 			{
 				// i915's 9-bit coefficient mantissa tops out at 511/512, so send unity instead.
@@ -4777,8 +4832,33 @@ bool drm_update_color_mgmt(struct drm_t *drm)
 				0,       vGain.y, 0,       0,
 				0,       0,       vGain.z, 0,
 			};
-			drm->pending.encoded_gain_ctm_id[ i ] = GetBackend()->CreateBackendBlob( ctm );
+			drm->color_mgmt_cache.encoded_gain_ctm_id[ uEOTF ] = GetBackend()->CreateBackendBlob( ctm );
 		}
+	}
+
+	drm->pending.encoded_gain_ctm_id[ uEOTF ] = drm->color_mgmt_cache.encoded_gain_ctm_id[ uEOTF ];
+	return drm->pending.encoded_gain_ctm_id[ uEOTF ].get();
+}
+
+bool drm_update_color_mgmt(struct drm_t *drm)
+{
+	if ( !drm_supports_color_mgmt( drm ) && !g_bSupportsColorPipeline )
+		return true;
+
+	drm_sync_color_mgmt_cache( drm );
+
+	if ( g_ColorMgmt.serial == drm->pending.color_mgmt_serial )
+		return true;
+
+	drm->pending.color_mgmt_serial = g_ColorMgmt.serial;
+
+	for ( uint32_t i = 0; i < EOTF_Count; i++ )
+	{
+		drm->pending.shaperlut_id[ i ] = nullptr;
+		drm->pending.lut3d_id[ i ] = nullptr;
+		drm->pending.shaperlut_colorop_id[ i ] = nullptr;
+		drm->pending.lut3d_colorop_id[ i ] = nullptr;
+		drm->pending.encoded_gain_ctm_id[ i ] = nullptr;
 	}
 
 	return true;
