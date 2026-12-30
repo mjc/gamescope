@@ -83,6 +83,7 @@ shader_src = [
   'shaders/cs_nis_hdr_linear_fp16.comp',
   'shaders/cs_rgb_to_nv12.comp',
   'shaders/cs_sgsr.comp',
+  'shaders/cs_sgsr_fp16.comp',
 ]
 
 spirv_shaders = glsl_generator.process(shader_src)

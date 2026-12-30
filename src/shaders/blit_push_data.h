@@ -18,5 +18,9 @@ uniform layers_t {
     float u_itmTargetNits;
 
     uint u_rotation;
+    uint u_colorMgmtFlags;
+    int u_blur_steps;
+    float u_blur_weights[VKR_MAX_BLUR_STEPS];
+    float u_blur_offsets[VKR_MAX_BLUR_STEPS];
 };
 

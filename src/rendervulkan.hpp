@@ -301,6 +301,7 @@ struct FrameInfo_t
 
 	gamescope::Rc<CVulkanTexture> shaperLut[EOTF_Count];
 	gamescope::Rc<CVulkanTexture> lut3D[EOTF_Count];
+	bool shaperIdentity[EOTF_Count] = {};
 
 	bool allowVRR;
 	// Content identical to the previous present, eg. an adaptive sync idle hold.

@@ -52,6 +52,7 @@
 #include "cs_nis_hdr_linear_fp16.h"
 #include "cs_rgb_to_nv12.h"
 #include "cs_sgsr.h"
+#include "cs_sgsr_fp16.h"
 
 #define A_CPU
 #include "shaders/ffx_a.h"
@@ -982,15 +983,16 @@ bool CVulkanDevice::createShaders()
 		SHADER(EASU, cs_easu_fp16);
 		SHADER(NIS, cs_nis_fp16);
 		SHADER(NIS_HDR_LINEAR, cs_nis_hdr_linear_fp16);
+		SHADER(SGSR, cs_sgsr_fp16);
 	}
 	else
 	{
 		SHADER(EASU, cs_easu);
 		SHADER(NIS, cs_nis);
 		SHADER(NIS_HDR_LINEAR, cs_nis_hdr_linear);
+		SHADER(SGSR, cs_sgsr);
 	}
 	SHADER(RGB_TO_NV12, cs_rgb_to_nv12);
-	SHADER(SGSR, cs_sgsr);
 #undef SHADER
 
 	for (uint32_t i = 0; i < shaderInfos.size(); i++)
@@ -3950,6 +3952,120 @@ float g_flInternalDisplayBrightnessNits = 500.0f;
 float g_flHDRItmSdrNits = 100.f;
 float g_flHDRItmTargetNits = 1000.f;
 
+struct BlurKernel_t
+{
+	int32_t steps;
+	float weights[VKR_MAX_BLUR_STEPS];
+	float offsets[VKR_MAX_BLUR_STEPS];
+};
+
+static constexpr BlurKernel_t s_BlurKernels[19] = {
+	{ 1,
+	  { 0.50000000f },
+	  { 0.01741678f } },
+	{ 2,
+	  { 0.44907984f, 0.05092017f },
+	  { 0.53804874f, 2.06277966f } },
+	{ 3,
+	  { 0.33022788f, 0.15701161f, 0.01276049f },
+	  { 0.62183881f, 2.27310348f, 4.14653015f } },
+	{ 4,
+	  { 0.24961469f, 0.19246334f, 0.05147626f, 0.00644572f },
+	  { 0.64434171f, 2.37884760f, 4.29111052f, 6.21660709f } },
+	{ 5,
+	  { 0.19954681f, 0.18945214f, 0.08376212f, 0.02321143f, 0.00402750f },
+	  { 0.65318614f, 2.42546821f, 4.36803484f, 6.31411505f, 8.26478577f } },
+	{ 6,
+	  { 0.16501401f, 0.17507112f, 0.10112059f, 0.04267556f, 0.01315655f, 0.00296217f },
+	  { 0.65771931f, 2.45016599f, 4.41095972f, 6.37285233f, 8.33626175f, 10.30153465f } },
+	{ 7,
+	  { 0.14089632f, 0.15927219f, 0.10714546f, 0.05746555f, 0.02457064f, 0.00837465f, 0.00227519f },
+	  { 0.66025251f, 2.46415234f, 4.43572092f, 6.40770626f, 8.38027859f, 10.35359478f, 12.32779312f } },
+	{ 8,
+	  { 0.12248611f, 0.14426580f, 0.10711376f, 0.06708494f, 0.03544008f, 0.01579223f, 0.00593551f, 0.00188158f },
+	  { 0.66187197f, 2.47315121f, 4.45177603f, 6.43057728f, 8.40962982f, 10.38900566f, 12.36877155f, 14.34898853f } },
+	{ 9,
+	  { 0.10855028f, 0.13135010f, 0.10405597f, 0.07215953f, 0.04380336f, 0.02327578f, 0.01082628f, 0.00440784f, 0.00157086f },
+	  { 0.66292763f, 2.47903848f, 4.46231890f, 6.44568348f, 8.42916870f, 10.41281033f, 12.39664268f, 14.38069725f, 16.36500549f } },
+	{ 10,
+	  { 0.09721643f, 0.11994337f, 0.09955716f, 0.07429117f, 0.04983896f, 0.03005843f, 0.01629773f, 0.00794417f, 0.00348120f, 0.00137140f },
+	  { 0.66368324f, 2.48326135f, 4.46989584f, 6.45657301f, 8.44331169f, 10.43013191f, 12.41704941f, 14.40408325f, 16.39124870f, 18.37856293f } },
+	{ 11,
+	  { 0.08818824f, 0.11032440f, 0.09467436f, 0.07444362f, 0.05363600f, 0.03540938f, 0.02141965f, 0.01187237f, 0.00602965f, 0.00280591f, 0.00119642f },
+	  { 0.66422051f, 2.48626900f, 4.47529793f, 6.46435070f, 8.45343781f, 10.44256973f, 12.43175602f, 14.42100716f, 16.41033173f, 18.39974213f, 20.38924408f } },
+	{ 12,
+	  { 0.08053473f, 0.10183022f, 0.08965189f, 0.07338920f, 0.05585918f, 0.03953177f, 0.02601279f, 0.01591534f, 0.00905383f, 0.00478890f, 0.00235519f, 0.00107696f },
+	  { 0.66463250f, 2.48857713f, 4.47944689f, 6.47033072f, 8.46123409f, 10.45216274f, 12.44312382f, 14.43412209f, 16.42516327f, 18.41625404f, 20.40739822f, 22.39860344f } },
+	{ 13,
+	  { 0.07409717f, 0.09446181f, 0.08481805f, 0.07161362f, 0.05685627f, 0.04244593f, 0.02979672f, 0.01966869f, 0.01220834f, 0.00712544f, 0.00391057f, 0.00201809f, 0.00097930f },
+	  { 0.66494846f, 2.49034905f, 4.48263311f, 6.47492552f, 8.46722984f, 10.45954895f, 12.45188808f, 14.44425011f, 16.43663788f, 18.42905617f, 20.42150688f, 22.41399384f, 24.40652084f } },
+	{ 14,
+	  { 0.06871720f, 0.08815804f, 0.08036669f, 0.06949072f, 0.05699201f, 0.04433407f, 0.03271127f, 0.02289252f, 0.01519587f, 0.00956738f, 0.00571342f, 0.00323620f, 0.00173864f, 0.00088596f },
+	  { 0.66519141f, 2.49171162f, 4.48508406f, 6.47846127f, 8.47184658f, 10.46524143f, 12.45864868f, 14.45207024f, 16.44550896f, 18.43896484f, 20.43244362f, 22.42594528f, 24.41947365f, 26.41302872f } },
+	{ 15,
+	  { 0.06396806f, 0.08249077f, 0.07613957f, 0.06713246f, 0.05654208f, 0.04549127f, 0.03496240f, 0.02566796f, 0.01800106f, 0.01205929f, 0.00771723f, 0.00471757f, 0.00275480f, 0.00153666f, 0.00081881f },
+	  { 0.66539001f, 2.49282646f, 4.48708963f, 6.48135614f, 8.47562790f, 10.46990585f, 12.46419144f, 14.45848656f, 16.45279312f, 18.44711113f, 20.44144249f, 22.43579102f, 24.43015480f, 26.42453575f, 28.41893768f } },
+	{ 16,
+	  { 0.05991369f, 0.07758097f, 0.07231852f, 0.06476077f, 0.05571122f, 0.04604065f, 0.03655175f, 0.02787681f, 0.02042424f, 0.01437529f, 0.00971975f, 0.00631337f, 0.00393945f, 0.00236144f, 0.00135983f, 0.00075225f },
+	  { 0.66554797f, 2.49371290f, 4.48868465f, 6.48365831f, 8.47863579f, 10.47361755f, 12.46860409f, 14.46359730f, 16.45859718f, 18.45360756f, 20.44862556f, 22.44365311f, 24.43869400f, 26.43374634f, 28.42881012f, 30.42388916f } },
+	{ 17,
+	  { 0.05626789f, 0.07311317f, 0.06872338f, 0.06235151f, 0.05460383f, 0.04615650f, 0.03765964f, 0.02965876f, 0.02254568f, 0.01654273f, 0.01171613f, 0.00800931f, 0.00528492f, 0.00336601f, 0.00206931f, 0.00122792f, 0.00070331f },
+	  { 0.66568094f, 2.49445939f, 4.49002790f, 6.48559809f, 8.48117065f, 10.47674561f, 12.47232437f, 14.46790791f, 16.46349525f, 18.45908928f, 20.45469093f, 22.45029831f, 24.44591331f, 26.44153595f, 28.43717003f, 30.43281174f, 32.42846298f } },
+	{ 18,
+	  { 0.05310436f, 0.06919800f, 0.06548640f, 0.06005197f, 0.05336076f, 0.04594468f, 0.03833250f, 0.03098971f, 0.02427652f, 0.01842781f, 0.01355438f, 0.00966059f, 0.00667185f, 0.00446486f, 0.00289525f, 0.00181922f, 0.00110764f, 0.00065348f },
+	  { 0.66578931f, 2.49506807f, 4.49112320f, 6.48717976f, 8.48323727f, 10.47929764f, 12.47535992f, 14.47142506f, 16.46749496f, 18.46356773f, 20.45964622f, 22.45572853f, 24.45181656f, 26.44791031f, 28.44401169f, 30.44011879f, 32.43623352f, 34.43235397f } },
+	{ 19,
+	  { 0.05021843f, 0.06559712f, 0.06244280f, 0.05778965f, 0.05199815f, 0.04548788f, 0.03868776f, 0.03199053f, 0.02571813f, 0.02010145f, 0.01527514f, 0.01128530f, 0.00810608f, 0.00566081f, 0.00384341f, 0.00253702f, 0.00162818f, 0.00101589f, 0.00061626f },
+	  { 0.66588259f, 2.49559236f, 4.49206638f, 6.48854160f, 8.48501778f, 10.48149586f, 12.47797489f, 14.47445679f, 16.47094154f, 18.46742821f, 20.46391869f, 22.46041298f, 24.45691109f, 26.45341301f, 28.44991875f, 30.44643021f, 32.44294739f, 34.43946838f, 36.43599701f } },
+};
+
+static bool isIdentityCtm(const glm::mat3x4 &m)
+{
+	return m[0][0] == 1.0f && m[0][1] == 0.0f && m[0][2] == 0.0f && m[0][3] == 0.0f &&
+	       m[1][0] == 0.0f && m[1][1] == 1.0f && m[1][2] == 0.0f && m[1][3] == 0.0f &&
+	       m[2][0] == 0.0f && m[2][1] == 0.0f && m[2][2] == 1.0f && m[2][3] == 0.0f;
+}
+
+static uint32_t computeColorMgmtFlags(const FrameInfo_t *frameInfo, bool bAllowSkipOutputBlendTf)
+{
+	uint32_t flags = 0;
+	for (uint32_t i = 0; i < EOTF_Count; i++)
+	{
+		if (frameInfo->shaperLut[i] && frameInfo->lut3D[i])
+		{
+			flags |= 1u << (VKR_COLOR_MGMT_HAS_LUT3D_SHIFT + i);
+			if (!frameInfo->shaperIdentity[i])
+				flags |= 1u << (VKR_COLOR_MGMT_HAS_SHAPER_SHIFT + i);
+		}
+	}
+
+	for (int i = 0; i < frameInfo->layers.count(); i++)
+	{
+		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get(i);
+		if (!layer.ctm || isIdentityCtm(layer.ctm->View<glm::mat3x4>()))
+			flags |= 1u << (VKR_COLOR_MGMT_IDENTITY_CTM_SHIFT + i);
+	}
+
+	if (bAllowSkipOutputBlendTf &&
+		frameInfo->layers.count() == 1 &&
+		frameInfo->layers.get(0).opacity == 1.0f)
+	{
+		const GamescopeAppTextureColorspace cs = frameInfo->layers.get(0).colorspace;
+		const uint32_t effectiveDebug = g_uCompositeDebug;
+		const bool bDebugBlocks = (effectiveDebug & (CompositeDebugFlag::PlaneBorders | CompositeDebugFlag::Heatmap)) != 0;
+		if (cs != GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU && !bDebugBlocks)
+		{
+			const uint32_t planeEotf = (cs == GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR || cs == GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB)
+				? EOTF_Gamma22
+				: EOTF_PQ;
+			if ((flags & (1u << (VKR_COLOR_MGMT_HAS_LUT3D_SHIFT + planeEotf))) != 0)
+				flags |= VKR_COLOR_MGMT_SKIP_OUTPUT_BLEND_TF;
+		}
+	}
+
+	return flags;
+}
+
 #pragma pack(push, 1)
 struct BlitPushData_t
 {
@@ -3970,12 +4086,18 @@ struct BlitPushData_t
     float u_itmTargetNits; // unset
 
 	uint32_t u_rotation;
+	uint32_t u_colorMgmtFlags;
+	int32_t u_blur_steps;
+	float u_blur_weights[VKR_MAX_BLUR_STEPS];
+	float u_blur_offsets[VKR_MAX_BLUR_STEPS];
 
-	explicit BlitPushData_t(const struct FrameInfo_t *frameInfo, uint32_t rotation = 0)
+	explicit BlitPushData_t(const struct FrameInfo_t *frameInfo, uint32_t rotation = 0, bool bAllowSkipOutputBlendTf = true)
 	{
 		u_shaderFilter = 0;
 		u_alphaMode = 0;
 		u_rotation = rotation;
+		u_colorMgmtFlags = computeColorMgmtFlags(frameInfo, bAllowSkipOutputBlendTf);
+		u_blur_steps = 0;
 
 		for (int i = 0; i < frameInfo->layers.count(); i++) {
 			const FrameInfo_t::Layer_t *layer = &frameInfo->layers.get( i );
@@ -4009,6 +4131,13 @@ struct BlitPushData_t
 		borderMask = frameInfo->borderMask();
 		frameId = s_frameId++;
 		blurRadius = frameInfo->blurRadius ? ( frameInfo->blurRadius * 2 ) - 1 : 0;
+		if (frameInfo->blurLayer0 != BLUR_MODE_OFF)
+		{
+			const BlurKernel_t &kernel = s_BlurKernels[std::min<uint32_t>(blurRadius / 2u, 18u)];
+			u_blur_steps = kernel.steps;
+			memcpy(u_blur_weights, kernel.weights, sizeof(float) * kernel.steps);
+			memcpy(u_blur_offsets, kernel.offsets, sizeof(float) * kernel.steps);
+		}
 
 		u_linearToNits = g_flInternalDisplayBrightnessNits;
 		u_nitsToLinear = 1.0f / g_flInternalDisplayBrightnessNits;
@@ -4023,6 +4152,8 @@ struct BlitPushData_t
         u_shaderFilter = (uint32_t)GamescopeUpscaleFilter::LINEAR;
 		u_alphaMode = 0;
 		u_rotation = 0;
+		u_colorMgmtFlags = 1u << VKR_COLOR_MGMT_IDENTITY_CTM_SHIFT;
+		u_blur_steps = 0;
 		ctm[0] = glm::mat3x4
 		{
 			1, 0, 0, 0,
@@ -4136,12 +4267,14 @@ struct RcasPushData_t
     float u_itmTargetNits; // unset
 
 	uint32_t u_rotation;
+	uint32_t u_colorMgmtFlags;
 
 	RcasPushData_t(const struct FrameInfo_t *frameInfo, float sharpness, uint32_t rotation = 0)
 	{
 		uvec4_t tmp;
 		FsrRcasCon(&tmp.x, sharpness);
 		u_rotation = rotation;
+		u_colorMgmtFlags = computeColorMgmtFlags(frameInfo, true);
 		u_layer0Offset.x = uint32_t(int32_t(frameInfo->layers.get( 0 ).offset.x));
 		u_layer0Offset.y = uint32_t(int32_t(frameInfo->layers.get( 0 ).offset.y));
 		u_borderMask = frameInfo->borderMask() >> 1u;
@@ -4652,7 +4785,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 			cmdBuffer->setSamplerUnnormalized(i, true);
 			cmdBuffer->setSamplerNearest(i, false);
 		}
-		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo, uOutputRotation);
+		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo, uOutputRotation, false);
 
 		int pixelsPerGroup = 8;
 
@@ -4676,7 +4809,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		cmdBuffer->bindPipeline( g_device.pipeline(SHADER_TYPE_BLIT, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF ));
 		bind_all_layers(cmdBuffer.get(), frameInfo);
 		cmdBuffer->bindTarget(compositeImage);
-		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo, uOutputRotation);
+		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo, uOutputRotation, true);
 
 		const int pixelsPerGroup = 8;
 

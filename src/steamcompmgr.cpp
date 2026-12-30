@@ -3119,8 +3119,9 @@ static void paint_pipewire()
 	// Apply screenshot-style color management.
 	for ( uint32_t nInputEOTF = 0; nInputEOTF < EOTF_Count; nInputEOTF++ )
 	{
-		frameInfo.lut3D[nInputEOTF]     = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut3d;
-		frameInfo.shaperLut[nInputEOTF] = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut1d;
+		frameInfo.lut3D[nInputEOTF]          = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut3d;
+		frameInfo.shaperLut[nInputEOTF]      = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut1d;
+		frameInfo.shaperIdentity[nInputEOTF] = g_ScreenshotColorMgmtLuts[nInputEOTF].bShaperIdentity;
 	}
 
 	const uint64_t ulFocusAppId = s_pPipewireBuffer->gamescope_info.focus_appid;
@@ -3818,6 +3819,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		{
 			frameInfo.shaperLut[i] = g_ColorMgmtLuts[i].vk_lut1d;
 			frameInfo.lut3D[i] = g_ColorMgmtLuts[i].vk_lut3d;
+			frameInfo.shaperIdentity[i] = g_ColorMgmtLuts[i].bShaperIdentity;
 		}
 	}
 
@@ -3895,6 +3897,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					auto& luts = bHDRScreenshot ? g_ScreenshotColorMgmtLutsHDR : g_ScreenshotColorMgmtLuts;
 					frameInfo.lut3D[nInputEOTF] = luts[nInputEOTF].vk_lut3d;
 					frameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
+					frameInfo.shaperIdentity[nInputEOTF] = luts[nInputEOTF].bShaperIdentity;
 				}
 
 				if ( oScreenshotInfo->eScreenshotType == GAMESCOPE_CONTROL_SCREENSHOT_TYPE_BASE_PLANE_ONLY )
@@ -3955,6 +3958,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					auto& luts = bHDRScreenshot ? g_ScreenshotColorMgmtLutsHDR : g_ScreenshotColorMgmtLuts;
 					screenshotFrameInfo.lut3D[nInputEOTF] = luts[nInputEOTF].vk_lut3d;
 					screenshotFrameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
+					screenshotFrameInfo.shaperIdentity[nInputEOTF] = luts[nInputEOTF].bShaperIdentity;
 				}
 
 				paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &screenshotFrameInfo, nullptr, PaintWindowFlag::SubpixelOffsets | PaintWindowFlag::SurfaceTree, 1.0f, pFocus->overrideWindow );

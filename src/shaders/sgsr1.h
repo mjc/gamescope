@@ -33,42 +33,58 @@ SPDX-License-Identifier: BSD-3-Clause
 // Adapted from Qualcomm SGSR1, d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e.
 // sgsr/v1/include/glsl/sgsr1_shader_mobile.frag, with the departures noted below.
 
-mediump float sgsrFastLanczos2(mediump float x)
+#ifdef SGSR_FP16
+#define sgsr_float float16_t
+#define sgsr_vec2 f16vec2
+#define sgsr_vec4 f16vec4
+#define SGSR_F float16_t
+#define SGSR_V2 f16vec2
+#define SGSR_V4 f16vec4
+#else
+#define sgsr_float mediump float
+#define sgsr_vec2 mediump vec2
+#define sgsr_vec4 mediump vec4
+#define SGSR_F float
+#define SGSR_V2 vec2
+#define SGSR_V4 vec4
+#endif
+
+sgsr_float sgsrFastLanczos2(sgsr_float x)
 {
 	// The polynomial turns positive again past 4, the narrower kernel can reach it.
-	x = min(x, 4.0);
-	mediump float wA = x-4.0;
-	mediump float wB = x*wA-wA;
+	x = min(x, SGSR_F(4.0));
+	sgsr_float wA = x - SGSR_F(4.0);
+	sgsr_float wB = x * wA - wA;
 	wA *= wA;
-	return wB*wA;
+	return wB * wA;
 }
 // Above the reference 0.55 to narrow the kernel, so far taps cannot outvote a lone dark texel.
-const float sgsrKernelWidth = 0.8;
+const sgsr_float sgsrKernelWidth = SGSR_F(0.8);
 
 // Outlier rejection fades in with tap distance, so the texel covering the pixel always votes.
-mediump float sgsrWeight(mediump float dx, mediump float dy, mediump float g, mediump float std)
+sgsr_float sgsrWeight(sgsr_float dx, sgsr_float dy, sgsr_float g, sgsr_float std)
 {
-	mediump float d2 = (dx*dx)+(dy*dy);
-	mediump float outlier = clamp(abs(g)*std, 0.0, 1.0) * min(d2 * 0.5, 1.0);
+	sgsr_float d2 = (dx * dx) + (dy * dy);
+	sgsr_float outlier = clamp(abs(g) * std, SGSR_F(0.0), SGSR_F(1.0)) * min(d2 * SGSR_F(0.5), SGSR_F(1.0));
 	return sgsrFastLanczos2(d2 * sgsrKernelWidth + outlier);
 }
 // Clamped to its own nearest 2x2, so shared weights cannot pull a channel out of range.
-mediump float sgsrChannel(mediump float w[12], mediump vec4 ud, mediump vec4 l, mediump vec4 r, mediump float invSum)
+sgsr_float sgsrChannel(sgsr_float w[12], sgsr_vec4 ud, sgsr_vec4 l, sgsr_vec4 r, sgsr_float invSum)
 {
-	mediump float acc = dot(vec4(w[0], w[1], w[2], w[3]), ud) + dot(vec4(w[4], w[5], w[6], w[7]), l) + dot(vec4(w[8], w[9], w[10], w[11]), r);
-	mediump float lo = min(min(l.y, l.z), min(r.x, r.w));
-	mediump float hi = max(max(l.y, l.z), max(r.x, r.w));
+	sgsr_float acc = dot(SGSR_V4(w[0], w[1], w[2], w[3]), ud) + dot(SGSR_V4(w[4], w[5], w[6], w[7]), l) + dot(SGSR_V4(w[8], w[9], w[10], w[11]), r);
+	sgsr_float lo = min(min(l.y, l.z), min(r.x, r.w));
+	sgsr_float hi = max(max(l.y, l.z), max(r.x, r.w));
 	return clamp(acc * invSum, lo, hi);
 }
-mediump float sgsrMean(mediump vec4 l, mediump vec4 r)
+sgsr_float sgsrMean(sgsr_vec4 l, sgsr_vec4 r)
 {
-	return (l.y+l.z+r.x+r.w)*0.25;
+	return (l.y + l.z + r.x + r.w) * SGSR_F(0.25);
 }
 
 vec4 sampleSgsr1(sampler2D tex, vec2 uv)
 {
-	const float edgeThreshold = 8.0 / 255.0;
-	mediump vec4 color = textureLod(tex, uv, 0.0);
+	const sgsr_float edgeThreshold = SGSR_F(8.0 / 255.0);
+	sgsr_vec4 color = SGSR_V4(textureLod(tex, uv, 0.0));
 
 	vec2 size = vec2(textureSize(tex, 0));
 	vec4 viewport = vec4(1.0 / size, size);
@@ -76,10 +92,10 @@ vec4 sampleSgsr1(sampler2D tex, vec2 uv)
 		highp vec2 imgCoord = ((uv*viewport.zw)+vec2(-0.5,0.5));
 		highp vec2 imgCoordPixel = floor(imgCoord);
 		highp vec2 coord = (imgCoordPixel*viewport.xy);
-		mediump vec2 pl = (imgCoord+(-imgCoordPixel));
-		mediump vec4 leftG = textureGather(tex,coord, 1);
+		sgsr_vec2 pl = SGSR_V2(imgCoord+(-imgCoordPixel));
+		sgsr_vec4 leftG = SGSR_V4(textureGather(tex,coord, 1));
 
-		mediump float edgeVote = abs(leftG.z - leftG.y) + abs(color.g - leftG.y)  + abs(color.g - leftG.z) ;
+		sgsr_float edgeVote = abs(leftG.z - leftG.y) + abs(color.g - leftG.y)  + abs(color.g - leftG.z) ;
 		if(edgeVote > edgeThreshold)
 		{
 			// Red and blue wait on green's weights so twelve gathers are never live at once.
@@ -88,52 +104,52 @@ vec4 sampleSgsr1(sampler2D tex, vec2 uv)
 			highp vec2 rightCoord = coord + vec2(viewport.x, 0.0);
 			highp vec2 upCoord = coord + vec2(0.0, -viewport.y);
 			highp vec2 downCoord = coord + vec2(0.0, viewport.y);
-			mediump vec4 rightG = textureGather(tex,rightCoord, 1);
-			mediump vec4 upDownG;
-			upDownG.xy = textureGather(tex,upCoord, 1).wz;
-			upDownG.zw = textureGather(tex,downCoord, 1).yx;
+			sgsr_vec4 rightG = SGSR_V4(textureGather(tex,rightCoord, 1));
+			sgsr_vec4 upDownG;
+			upDownG.xy = SGSR_V2(textureGather(tex,upCoord, 1).wz);
+			upDownG.zw = SGSR_V2(textureGather(tex,downCoord, 1).yx);
 
-			mediump float meanG = sgsrMean(leftG, rightG);
-			leftG -= vec4(meanG); rightG -= vec4(meanG); upDownG -= vec4(meanG);
+			sgsr_float meanG = sgsrMean(leftG, rightG);
+			leftG -= SGSR_V4(meanG); rightG -= SGSR_V4(meanG); upDownG -= SGSR_V4(meanG);
 
-			mediump float sum = (((((abs(leftG.x)+abs(leftG.y))+abs(leftG.z))+abs(leftG.w))+(((abs(rightG.x)+abs(rightG.y))+abs(rightG.z))+abs(rightG.w)))+(((abs(upDownG.x)+abs(upDownG.y))+abs(upDownG.z))+abs(upDownG.w)));
-			mediump float std = 2.181818/sum;
+			sgsr_float sum = (((((abs(leftG.x)+abs(leftG.y))+abs(leftG.z))+abs(leftG.w))+(((abs(rightG.x)+abs(rightG.y))+abs(rightG.z))+abs(rightG.w)))+(((abs(upDownG.x)+abs(upDownG.y))+abs(upDownG.z))+abs(upDownG.w)));
+			sgsr_float std = SGSR_F(2.181818)/sum;
 
-			mediump float w[12];
-			w[0]  = sgsrWeight(pl.x,     pl.y+1.0, upDownG.x, std);
-			w[1]  = sgsrWeight(pl.x-1.0, pl.y+1.0, upDownG.y, std);
-			w[2]  = sgsrWeight(pl.x-1.0, pl.y-2.0, upDownG.z, std);
-			w[3]  = sgsrWeight(pl.x,     pl.y-2.0, upDownG.w, std);
-			w[4]  = sgsrWeight(pl.x+1.0, pl.y-1.0, leftG.x, std);
-			w[5]  = sgsrWeight(pl.x,     pl.y-1.0, leftG.y, std);
-			w[6]  = sgsrWeight(pl.x,     pl.y,     leftG.z, std);
-			w[7]  = sgsrWeight(pl.x+1.0, pl.y,     leftG.w, std);
-			w[8]  = sgsrWeight(pl.x-1.0, pl.y-1.0, rightG.x, std);
-			w[9]  = sgsrWeight(pl.x-2.0, pl.y-1.0, rightG.y, std);
-			w[10] = sgsrWeight(pl.x-2.0, pl.y,     rightG.z, std);
-			w[11] = sgsrWeight(pl.x-1.0, pl.y,     rightG.w, std);
-			mediump float invSum = 1.0 / (((w[0]+w[1])+(w[2]+w[3]))+((w[4]+w[5])+(w[6]+w[7]))+((w[8]+w[9])+(w[10]+w[11])));
+			sgsr_float w[12];
+			w[0]  = sgsrWeight(pl.x,              pl.y+SGSR_F(1.0), upDownG.x, std);
+			w[1]  = sgsrWeight(pl.x-SGSR_F(1.0), pl.y+SGSR_F(1.0), upDownG.y, std);
+			w[2]  = sgsrWeight(pl.x-SGSR_F(1.0), pl.y-SGSR_F(2.0), upDownG.z, std);
+			w[3]  = sgsrWeight(pl.x,              pl.y-SGSR_F(2.0), upDownG.w, std);
+			w[4]  = sgsrWeight(pl.x+SGSR_F(1.0), pl.y-SGSR_F(1.0), leftG.x, std);
+			w[5]  = sgsrWeight(pl.x,              pl.y-SGSR_F(1.0), leftG.y, std);
+			w[6]  = sgsrWeight(pl.x,              pl.y,             leftG.z, std);
+			w[7]  = sgsrWeight(pl.x+SGSR_F(1.0), pl.y,             leftG.w, std);
+			w[8]  = sgsrWeight(pl.x-SGSR_F(1.0), pl.y-SGSR_F(1.0), rightG.x, std);
+			w[9]  = sgsrWeight(pl.x-SGSR_F(2.0), pl.y-SGSR_F(1.0), rightG.y, std);
+			w[10] = sgsrWeight(pl.x-SGSR_F(2.0), pl.y,             rightG.z, std);
+			w[11] = sgsrWeight(pl.x-SGSR_F(1.0), pl.y,             rightG.w, std);
+			sgsr_float invSum = SGSR_F(1.0) / (((w[0]+w[1])+(w[2]+w[3]))+((w[4]+w[5])+(w[6]+w[7]))+((w[8]+w[9])+(w[10]+w[11])));
 
 			// Green is centered on its mean, so its clamp window is centered too.
 			color.g = meanG + sgsrChannel(w, upDownG, leftG, rightG, invSum);
 			{
-				mediump vec4 l = textureGather(tex,leftCoord, 0);
-				mediump vec4 r = textureGather(tex,rightCoord, 0);
-				mediump vec4 ud;
-				ud.xy = textureGather(tex,upCoord, 0).wz;
-				ud.zw = textureGather(tex,downCoord, 0).yx;
+				sgsr_vec4 l = SGSR_V4(textureGather(tex,leftCoord, 0));
+				sgsr_vec4 r = SGSR_V4(textureGather(tex,rightCoord, 0));
+				sgsr_vec4 ud;
+				ud.xy = SGSR_V2(textureGather(tex,upCoord, 0).wz);
+				ud.zw = SGSR_V2(textureGather(tex,downCoord, 0).yx);
 				color.r = sgsrChannel(w, ud, l, r, invSum);
 			}
 			{
-				mediump vec4 l = textureGather(tex,leftCoord, 2);
-				mediump vec4 r = textureGather(tex,rightCoord, 2);
-				mediump vec4 ud;
-				ud.xy = textureGather(tex,upCoord, 2).wz;
-				ud.zw = textureGather(tex,downCoord, 2).yx;
+				sgsr_vec4 l = SGSR_V4(textureGather(tex,leftCoord, 2));
+				sgsr_vec4 r = SGSR_V4(textureGather(tex,rightCoord, 2));
+				sgsr_vec4 ud;
+				ud.xy = SGSR_V2(textureGather(tex,upCoord, 2).wz);
+				ud.zw = SGSR_V2(textureGather(tex,downCoord, 2).yx);
 				color.b = sgsrChannel(w, ud, l, r, invSum);
 			}
 		}
 	}
 
-	return color;
+	return vec4(color);
 }

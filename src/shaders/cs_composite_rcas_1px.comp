@@ -31,6 +31,7 @@ uniform layers_t {
     float u_itmTargetNits;
 
     uint u_rotation;
+    uint u_colorMgmtFlags;
 };
 
 #include "composite.h"
@@ -80,9 +81,23 @@ void rcasComposite(uvec2 pos)
             }
             else
             {
-                outputValue.rgb = colorspace_plane_degamma_tf(outputValue.rgb, colorspace);
-                outputValue.rgb = (vec4(outputValue.rgb, 1.0f) * u_ctm[0]).rgb;
-                outputValue.rgb = apply_layer_color_mgmt(outputValue.rgb, 0, colorspace);
+                uint plane_eotf = colorspace_to_eotf(colorspace);
+                bool direct_lut = (colorspace == colorspace_sRGB || colorspace == colorspace_pq) &&
+                                  is_layer_identity_ctm(0) &&
+                                  has_layer_lut3d(plane_eotf) &&
+                                  !c_itm_enable &&
+                                  !checkDebugFlag(compositedebug_Heatmap);
+                if (direct_lut)
+                {
+                    outputValue.rgb = apply_layer_luts(outputValue.rgb, plane_eotf);
+                }
+                else
+                {
+                    outputValue.rgb = colorspace_plane_degamma_tf(outputValue.rgb, colorspace);
+                    if (!is_layer_identity_ctm(0))
+                        outputValue.rgb = (vec4(outputValue.rgb, 1.0f) * u_ctm[0]).rgb;
+                    outputValue.rgb = apply_layer_color_mgmt(outputValue.rgb, 0, colorspace);
+                }
             }
             outputValue *= u_opacity[0];
         }

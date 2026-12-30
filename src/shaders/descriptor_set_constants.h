@@ -11,4 +11,11 @@
 
 #define VKR_LUT3D_COUNT 2 // Must match EOTF_Count
 
+#define VKR_MAX_BLUR_STEPS 20u
+
+#define VKR_COLOR_MGMT_HAS_LUT3D_SHIFT        0u
+#define VKR_COLOR_MGMT_HAS_SHAPER_SHIFT       2u
+#define VKR_COLOR_MGMT_SKIP_OUTPUT_BLEND_TF   (1u << 4)
+#define VKR_COLOR_MGMT_IDENTITY_CTM_SHIFT     8u
+
 #endif

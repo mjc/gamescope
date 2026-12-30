@@ -87,11 +87,26 @@ void compositing_debug(uvec2 coord, uint rotation) {
     }
 }
 
+bool has_layer_lut3d(uint plane_eotf) {
+    return (u_colorMgmtFlags & (1u << (VKR_COLOR_MGMT_HAS_LUT3D_SHIFT + plane_eotf))) != 0u;
+}
+
+bool has_layer_shaper(uint plane_eotf) {
+    return (u_colorMgmtFlags & (1u << (VKR_COLOR_MGMT_HAS_SHAPER_SHIFT + plane_eotf))) != 0u;
+}
+
+bool is_layer_identity_ctm(uint layerIdx) {
+    return (u_colorMgmtFlags & (1u << (VKR_COLOR_MGMT_IDENTITY_CTM_SHIFT + layerIdx))) != 0u;
+}
+
 // Takes a value already in the shaper LUT's encoding.
 vec3 apply_layer_luts(vec3 color, uint plane_eotf) {
-    color = perform_1dlut(color, s_shaperLut[plane_eotf]);
+    if (has_layer_shaper(plane_eotf))
+        color = perform_1dlut(color, s_shaperLut[plane_eotf]);
     color = perform_3dlut(color, s_lut3D[plane_eotf]);
-    return colorspace_blend_tf(color, c_output_eotf);
+    if ((u_colorMgmtFlags & VKR_COLOR_MGMT_SKIP_OUTPUT_BLEND_TF) == 0u)
+        color = colorspace_blend_tf(color, c_output_eotf);
+    return color;
 }
 
 // Takes in a scRGB/Linear encoded value and applies color management
@@ -128,7 +143,7 @@ vec3 apply_layer_color_mgmt(vec3 color, uint layer, uint colorspace) {
     //
     // We also need to do degamma here for non-linear views to blend in linear space.
     // ie. PQ -> PQ would need us to manually do bilinear here.
-    bool lut3d_enabled = textureQueryLevels(s_shaperLut[plane_eotf]) != 0;
+    bool lut3d_enabled = has_layer_lut3d(plane_eotf);
     if (lut3d_enabled)
     {
         color = colorspace_plane_shaper_tf(color, colorspace);
@@ -140,7 +155,7 @@ vec3 apply_layer_color_mgmt(vec3 color, uint layer, uint colorspace) {
 
 // Takes a PQ value that already went through the layer CTM, which is what the PQ shaper LUT expects.
 vec3 apply_layer_color_mgmt_pq(vec3 pq, uint layer, uint colorspace) {
-    bool direct = textureQueryLevels(s_shaperLut[EOTF_PQ]) != 0 &&
+    bool direct = has_layer_lut3d(EOTF_PQ) &&
                   !c_itm_enable &&
                   !(layer == 0 && checkDebugFlag(compositedebug_Heatmap));
     if (direct)
@@ -197,21 +212,41 @@ vec4 sampleLayerEx(sampler2D layerSampler, uint offsetLayerIdx, uint colorspaceL
         coord /= texSize;
 
     uint colorspace = get_layer_colorspace(colorspaceLayerIdx);
+    uint shaderFilter = get_layer_shaderfilter(offsetLayerIdx);
     vec4 color;
-    if (get_layer_shaderfilter(offsetLayerIdx) == filter_pixel) {
+    if (shaderFilter == filter_pixel) {
         vec2 output_res = texSize / u_scale[offsetLayerIdx];
         vec2 extent = max((texSize / output_res), vec2(1.0 / 256.0));
         color = sampleBandLimited(layerSampler, coord, unnormalized ? vec2(1.0f) : texSize, unnormalized ? vec2(1.0f) : vec2(1.0f) / texSize, extent, colorspace, unnormalized);
+        // JoshA: AMDGPU applies 3x4 CTM like this, where A is 1.0, but it only affects .rgb.
+        if (!is_layer_identity_ctm(colorspaceLayerIdx))
+            color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
+        color.rgb = apply_layer_color_mgmt(color.rgb, offsetLayerIdx, colorspace);
     }
-    else if (get_layer_shaderfilter(offsetLayerIdx) == filter_linear_emulated) {
+    else if (shaderFilter == filter_linear_emulated && (colorspace == colorspace_sRGB || colorspace == colorspace_pq)) {
         color = sampleBilinear(layerSampler, coord, colorspace, unnormalized);
+        if (!is_layer_identity_ctm(colorspaceLayerIdx))
+            color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
+        color.rgb = apply_layer_color_mgmt(color.rgb, offsetLayerIdx, colorspace);
     }
     else {
-        color = sampleRegular(layerSampler, coord, colorspace);
+        uint plane_eotf = colorspace_to_eotf(colorspace);
+        bool direct_lut = (colorspace == colorspace_sRGB || colorspace == colorspace_pq) &&
+                          is_layer_identity_ctm(colorspaceLayerIdx) &&
+                          has_layer_lut3d(plane_eotf) &&
+                          !c_itm_enable &&
+                          !(offsetLayerIdx == 0 && checkDebugFlag(compositedebug_Heatmap));
+        if (direct_lut) {
+            color = textureLod(layerSampler, coord, 0);
+            color.rgb = apply_layer_luts(color.rgb, plane_eotf);
+        }
+        else {
+            color = sampleRegular(layerSampler, coord, colorspace);
+            if (!is_layer_identity_ctm(colorspaceLayerIdx))
+                color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
+            color.rgb = apply_layer_color_mgmt(color.rgb, offsetLayerIdx, colorspace);
+        }
     }
-    // JoshA: AMDGPU applies 3x4 CTM like this, where A is 1.0, but it only affects .rgb.
-    color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
-    color.rgb = apply_layer_color_mgmt(color.rgb, offsetLayerIdx, colorspace);
 
     return color;
 }
@@ -221,5 +256,7 @@ vec4 sampleLayer(sampler2D layerSampler, uint layerIdx, vec2 uv, bool unnormaliz
 }
 
 vec3 encodeOutputColor(vec3 value) {
+    if ((u_colorMgmtFlags & VKR_COLOR_MGMT_SKIP_OUTPUT_BLEND_TF) != 0u)
+        return value;
     return colorspace_output_tf(value, c_output_eotf);
 }
