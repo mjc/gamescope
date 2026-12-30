@@ -689,6 +689,19 @@ inline T applyShaper( const T & input, EOTF source, EOTF dest, const tonemapping
     return calcLinearToEOTF( flLinear, g_bUseSourceEOTFForShaper ? source : dest, tonemapping );
 }
 
+inline float applyShaperScalar( float input, EOTF source, EOTF dest, const tonemapping_t & tonemapping, float flGain )
+{
+    if ( BIsShaperIdentity( source, dest, flGain ) || !tonemapping.bUseShaper )
+    {
+        return input;
+    }
+
+    float flLinear = flGain * calcEOTFToLinear( input, source, tonemapping );
+    flLinear = tonemapping.apply_scalar( flLinear );
+
+    return calcLinearToEOTF( flLinear, g_bUseSourceEOTFForShaper ? source : dest, tonemapping );
+}
+
 bool g_bHuePreservationWhenClipping = false;
 
 inline glm::vec3 calcNightModeMult( const nightmode_t & nightmode )
@@ -716,21 +729,40 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
     // when applying both.  I.e., you can put ANY transform in here, and it should work.
 
     static constexpr int32_t nLutEdgeSize3d = static_cast<int32_t>(lutEdgeSize3d);
+    const bool bShaperIdentity = BIsShaperIdentity( sourceEOTF, destEOTF, flGain ) || !tonemapping.bUseShaper;
+
     if ( pShaper )
     {
-        float flScale = 1.f / ( (float) nLutSize1d - 1.f );
+        const float flScale = 1.f / ( (float) nLutSize1d - 1.f );
         pShaper->resize( nLutSize1d );
 
-        for ( int nVal=0; nVal<nLutSize1d; ++nVal )
+        if ( bShaperIdentity )
         {
-            glm::vec3 sourceColorEOTFEncoded = { nVal * flScale, nVal * flScale, nVal * flScale };
-            glm::vec3 shapedSourceColor = applyShaper( sourceColorEOTFEncoded, sourceEOTF, destEOTF, tonemapping, flGain );
-            pShaper->dataR[nVal] = shapedSourceColor.r;
-            pShaper->dataG[nVal] = shapedSourceColor.g;
-            pShaper->dataB[nVal] = shapedSourceColor.b;
+            for ( int nVal = 0; nVal < nLutSize1d; ++nVal )
+            {
+                const float flVal = nVal * flScale;
+                pShaper->dataR[nVal] = flVal;
+                pShaper->dataG[nVal] = flVal;
+                pShaper->dataB[nVal] = flVal;
+            }
+            pShaper->startIndexR = 0;
+            pShaper->startIndexG = 0;
+            pShaper->startIndexB = 0;
         }
-
-        pShaper->finalize();
+        else
+        {
+            for ( int nVal = 0; nVal < nLutSize1d; ++nVal )
+            {
+                const float flShaped = applyShaperScalar( nVal * flScale, sourceEOTF, destEOTF, tonemapping, flGain );
+                pShaper->dataR[nVal] = flShaped;
+                pShaper->dataG[nVal] = flShaped;
+                pShaper->dataB[nVal] = flShaped;
+            }
+            const int nStartIndex = FindNonFlatStartIndex( pShaper->dataR );
+            pShaper->startIndexR = nStartIndex;
+            pShaper->startIndexG = nStartIndex;
+            pShaper->startIndexB = nStartIndex;
+        }
     }
 
     if ( pLut3d )
@@ -738,8 +770,12 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
         glm::mat3 xyz_from_dest = normalised_primary_matrix( dest.primaries, dest.white, 1.f );
         glm::mat3 dest_from_xyz = glm::inverse( xyz_from_dest );
 
-        glm::mat3 xyz_from_source = normalised_primary_matrix( source.primaries, source.white, 1.f );
-        glm::mat3 dest_from_source = dest_from_xyz * xyz_from_source; // XYZ scaling for white point adjustment
+        glm::mat3 dest_from_source( 1.f );
+        if ( source != dest )
+        {
+            glm::mat3 xyz_from_source = normalised_primary_matrix( source.primaries, source.white, 1.f );
+            dest_from_source = dest_from_xyz * xyz_from_source; // XYZ scaling for white point adjustment
+        }
 
         // Avoid roundoff when the output encoding is already native.
         glm::mat3 dest_from_native( 1.f );
@@ -772,54 +808,179 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
             }
         }
 
-        // Precalculate source color EOTF encoded per-edge.
-        glm::vec3 vSourceColorEOTFEncodedEdge[nLutEdgeSize3d];
-        float flEdgeScale = 1.f / ( (float) nLutEdgeSize3d - 1.f );
-        for ( int nIndex = 0; nIndex < nLutEdgeSize3d; ++nIndex )
+        // Precalculate source color EOTF encoded per-edge (shaper is identical across R/G/B).
+        float flSourceEdge[nLutEdgeSize3d];
+        const float flEdgeScale = 1.f / ( (float) nLutEdgeSize3d - 1.f );
+        if ( pShaper && !bShaperIdentity )
         {
-            vSourceColorEOTFEncodedEdge[nIndex] = glm::vec3( nIndex * flEdgeScale );
-            if ( pShaper )
+            const float *pStart = pShaper->dataR.data() + pShaper->startIndexR;
+            const float *pEnd = pShaper->dataR.data() + pShaper->dataR.size() - 1;
+            const float flInvScale = 1.f / ( pShaper->dataR.size() - 1.f );
+            for ( int nIndex = 0; nIndex < nLutEdgeSize3d; ++nIndex )
             {
-                vSourceColorEOTFEncodedEdge[nIndex] = ApplyLut1D_Inverse_Linear( *pShaper, vSourceColorEOTFEncodedEdge[nIndex] );
+                flSourceEdge[nIndex] = FindLutInv( pStart, pShaper->startIndexR, pEnd, flInvScale, nIndex * flEdgeScale );
+            }
+        }
+        else
+        {
+            for ( int nIndex = 0; nIndex < nLutEdgeSize3d; ++nIndex )
+            {
+                flSourceEdge[nIndex] = nIndex * flEdgeScale;
             }
         }
 
         pLut3d->resize( nLutEdgeSize3d );
-    
+
+        const bool bHasLook = pLook && !pLook->data.empty();
+        const bool bGamutBlendEnabled = ( mapping.blendAmountMin != 0.f || mapping.blendAmountMax != 0.f ) && ( dest_from_source != dest_from_native );
+        const glm::mat3 postBlendMat = whitePointDestAdaptation * glm::diagonal3x3( vMultLinear );
+
+        // Precompute linearized edge values when there is no 3D look LUT.
+        float flSourceLinearEdge[nLutEdgeSize3d];
+        if ( !bHasLook )
+        {
+            for ( int nIndex = 0; nIndex < nLutEdgeSize3d; ++nIndex )
+            {
+                flSourceLinearEdge[nIndex] = calcEOTFToLinear( flSourceEdge[nIndex], sourceEOTF, tonemapping );
+            }
+        }
+
+        if ( !bHasLook && !bGamutBlendEnabled )
+        {
+            const glm::mat3 combinedMat = postBlendMat * dest_from_source;
+
+            auto isDiagonal = []( const glm::mat3 &m )
+            {
+                constexpr float kEps = 1e-6f;
+                return fabsf( m[0][1] ) <= kEps && fabsf( m[0][2] ) <= kEps &&
+                       fabsf( m[1][0] ) <= kEps && fabsf( m[1][2] ) <= kEps &&
+                       fabsf( m[2][0] ) <= kEps && fabsf( m[2][1] ) <= kEps;
+            };
+
+            // Separable 1D-per-channel fast path when channels do not mix.
+            if ( !g_bHuePreservationWhenClipping &&
+                 ( tonemapping.eOperator == ETonemapOperator_None || tonemapping.eOperator == ETonemapOperator_EETF2390_Independent ) &&
+                 isDiagonal( combinedMat ) )
+            {
+                float flDestEdge[3][nLutEdgeSize3d];
+                const bool bUniformDiag = combinedMat[0][0] == combinedMat[1][1] && combinedMat[1][1] == combinedMat[2][2];
+                const int nChannelsToCompute = bUniformDiag ? 1 : 3;
+
+                for ( int c = 0; c < nChannelsToCompute; ++c )
+                {
+                    const float flScale = combinedMat[c][c];
+                    for ( int i = 0; i < nLutEdgeSize3d; ++i )
+                    {
+                        float flLinear = flScale * flSourceLinearEdge[i];
+                        if ( tonemapping.eOperator == ETonemapOperator_EETF2390_Independent )
+                            flLinear = tonemapping.eetf2390.apply( flLinear );
+                        flDestEdge[c][i] = calcLinearToEOTF( flLinear, destEOTF, tonemapping );
+                    }
+                }
+                if ( bUniformDiag )
+                {
+                    for ( int i = 0; i < nLutEdgeSize3d; ++i )
+                    {
+                        flDestEdge[1][i] = flDestEdge[0][i];
+                        flDestEdge[2][i] = flDestEdge[0][i];
+                    }
+                }
+
+                for ( int nBlue = 0; nBlue < nLutEdgeSize3d; ++nBlue )
+                {
+                    const float flB = flDestEdge[2][nBlue];
+                    for ( int nGreen = 0; nGreen < nLutEdgeSize3d; ++nGreen )
+                    {
+                        const float flG = flDestEdge[1][nGreen];
+                        glm::vec3 *pRow = &pLut3d->data[GetLut3DIndexRedFastRGB( 0, nGreen, nBlue, nLutEdgeSize3d )];
+                        for ( int nRed = 0; nRed < nLutEdgeSize3d; ++nRed )
+                        {
+                            pRow[nRed] = glm::vec3( flDestEdge[0][nRed], flG, flB );
+                        }
+                    }
+                }
+                return;
+            }
+
+            // General non-diagonal matrix with precomputed linear edges and hoisted matrix columns.
+            const glm::vec3 col0 = combinedMat[0];
+            const glm::vec3 col1 = combinedMat[1];
+            const glm::vec3 col2 = combinedMat[2];
+            const bool bHasTonemap = tonemapping.eOperator != ETonemapOperator_None;
+
+            for ( int nBlue = 0; nBlue < nLutEdgeSize3d; ++nBlue )
+            {
+                const glm::vec3 vBlue = col2 * flSourceLinearEdge[nBlue];
+                for ( int nGreen = 0; nGreen < nLutEdgeSize3d; ++nGreen )
+                {
+                    const glm::vec3 vGreenBlue = vBlue + col1 * flSourceLinearEdge[nGreen];
+                    glm::vec3 *pRow = &pLut3d->data[GetLut3DIndexRedFastRGB( 0, nGreen, nBlue, nLutEdgeSize3d )];
+                    for ( int nRed = 0; nRed < nLutEdgeSize3d; ++nRed )
+                    {
+                        glm::vec3 destColorLinear = vGreenBlue + col0 * flSourceLinearEdge[nRed];
+
+                        if ( bHasTonemap )
+                            destColorLinear = tonemapping.apply( destColorLinear );
+
+                        if ( g_bHuePreservationWhenClipping )
+                        {
+                            float flMax = std::max( std::max( destColorLinear.r, destColorLinear.g ), destColorLinear.b );
+                            if ( flMax > tonemapping.g22_luminance + 1.0f )
+                            {
+                                destColorLinear /= flMax;
+                                destColorLinear *= tonemapping.g22_luminance;
+                            }
+                        }
+
+                        pRow[nRed] = calcLinearToEOTF( destColorLinear, destEOTF, tonemapping );
+                    }
+                }
+            }
+            return;
+        }
+
+        const bool bConstantBlend = mapping.blendAmountMin == mapping.blendAmountMax;
+        const glm::mat3 combinedMatNoBlend = postBlendMat * dest_from_source;
+
         for ( int nBlue=0; nBlue<nLutEdgeSize3d; ++nBlue )
         {
             for ( int nGreen=0; nGreen<nLutEdgeSize3d; ++nGreen )
             {
+                glm::vec3 *pRow = &pLut3d->data[GetLut3DIndexRedFastRGB( 0, nGreen, nBlue, nLutEdgeSize3d )];
                 for ( int nRed=0; nRed<nLutEdgeSize3d; ++nRed )
                 {
-                    glm::vec3 sourceColorEOTFEncoded = glm::vec3( vSourceColorEOTFEncodedEdge[nRed].r, vSourceColorEOTFEncodedEdge[nGreen].g, vSourceColorEOTFEncodedEdge[nBlue].b );
-
-                    if ( pLook && !pLook->data.empty() )
+                    glm::vec3 sourceColorLinear;
+                    if ( bHasLook )
                     {
+                        glm::vec3 sourceColorEOTFEncoded( flSourceEdge[nRed], flSourceEdge[nGreen], flSourceEdge[nBlue] );
                         sourceColorEOTFEncoded = ApplyLut3D_Tetrahedral( *pLook, sourceColorEOTFEncoded );
+                        sourceColorLinear = calcEOTFToLinear( sourceColorEOTFEncoded, sourceEOTF, tonemapping );
+                    }
+                    else
+                    {
+                        sourceColorLinear = glm::vec3( flSourceLinearEdge[nRed], flSourceLinearEdge[nGreen], flSourceLinearEdge[nBlue] );
                     }
 
-                    // Convert to linearized display referred for source colorimetry
-                    glm::vec3 sourceColorLinear = calcEOTFToLinear( sourceColorEOTFEncoded, sourceEOTF, tonemapping );
+                    glm::vec3 destColorLinear;
+                    if ( bGamutBlendEnabled )
+                    {
+                        destColorLinear = dest_from_source * sourceColorLinear;
 
-                    // Convert to dest colorimetry (linearized display referred)
-                    glm::vec3 destColorLinear = dest_from_source * sourceColorLinear;
+                        float amount = mapping.blendAmountMin;
+                        if ( !bConstantBlend )
+                        {
+                            float colorSaturation = rgb_to_hsv( sourceColorLinear ).y;
+                            amount = cfit( colorSaturation, mapping.blendEnableMinSat, mapping.blendEnableMaxSat, mapping.blendAmountMin, mapping.blendAmountMax );
+                        }
+                        glm::vec3 nativeColorLinear = dest_from_native * sourceColorLinear;
+                        destColorLinear = glm::mix( destColorLinear, nativeColorLinear, amount );
 
-                    // Do a naive blending with native gamut based on saturation
-                    // ( A very simplified form of gamut mapping )
-                    // float colorSaturation = rgb_to_hsv( sourceColor ).y;
-                    float colorSaturation = rgb_to_hsv( sourceColorLinear ).y;
-                    float amount = cfit( colorSaturation, mapping.blendEnableMinSat, mapping.blendEnableMaxSat, mapping.blendAmountMin, mapping.blendAmountMax );
-                    // Treat the original linear RGB values as native display RGB,
-                    // then convert to the output color space before blending.
-                    glm::vec3 nativeColorLinear = dest_from_native * sourceColorLinear;
-                    destColorLinear = glm::mix( destColorLinear, nativeColorLinear, amount );
-
-                    // Apply linear Mult
-                    destColorLinear = vMultLinear * destColorLinear;
-
-                    // Apply destination virtual white point mapping
-                    destColorLinear = whitePointDestAdaptation * destColorLinear;
+                        destColorLinear = postBlendMat * destColorLinear;
+                    }
+                    else
+                    {
+                        destColorLinear = combinedMatNoBlend * sourceColorLinear;
+                    }
 
                     // Apply tonemapping
                     destColorLinear = tonemapping.apply( destColorLinear );
@@ -837,10 +998,7 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
                     }
 
                     // Apply dest EOTF
-                    glm::vec3 destColorEOTFEncoded = calcLinearToEOTF( destColorLinear, destEOTF, tonemapping );
-
-                    // Write LUT
-                    pLut3d->data[GetLut3DIndexRedFastRGB( nRed, nGreen, nBlue, nLutEdgeSize3d )] = destColorEOTFEncoded;
+                    pRow[nRed] = calcLinearToEOTF( destColorLinear, destEOTF, tonemapping );
                 }
             }
         }

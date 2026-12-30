@@ -59,8 +59,9 @@ inline T pq_to_nits( const T& pq )
     const float oo_m1 = 1.0f / 0.1593017578125f;
     const float oo_m2 = 1.0f / 78.84375f;
 
-    T num = glm::max(glm::pow(pq, T(oo_m2)) - c1, T(0.0f));
-    T den = c2 - c3 * glm::pow(pq, T(oo_m2));
+    T p = glm::pow(pq, T(oo_m2));
+    T num = glm::max(p - c1, T(0.0f));
+    T den = c2 - c3 * p;
 
     return glm::pow(num / den, T(oo_m1)) * 10000.0f;
 }
@@ -74,8 +75,9 @@ inline T nits_to_pq( const T& nits )
     const float c3 = 18.6875f;
     const float m1 = 0.1593017578125f;
     const float m2 = 78.84375f;
-    T num = c1 + c2 * glm::pow(y, T(m1));
-    T den = T(1.0) + c3 * glm::pow(y, T(m1));
+    T p = glm::pow(y, T(m1));
+    T num = c1 + c2 * p;
+    T den = T(1.0) + c3 * p;
     T n = glm::pow(num / den, T(m2));
     return n;
 }
@@ -286,6 +288,20 @@ struct tonemapping_t
 	float g22_luminance = 1.f; // what luminance should be applied for g22 EOTF conversions?
 	ETonemapOperator eOperator = ETonemapOperator_None;
 	eetf_2390_t eetf2390;
+
+	inline float apply_scalar( float inputNits ) const
+	{
+		switch ( eOperator )
+		{
+			case ETonemapOperator_EETF2390_Luma:
+			case ETonemapOperator_EETF2390_MaxChan:
+				return inputNits > 0.f ? eetf2390.apply( inputNits ) : 0.f;
+			case ETonemapOperator_EETF2390_Independent:
+				return eetf2390.apply( inputNits );
+			default:
+				return inputNits;
+		}
+	}
 
 	inline glm::vec3 apply( const glm::vec3 & inputNits ) const
 	{
