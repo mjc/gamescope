@@ -3,6 +3,7 @@
 #include <X11/Xlib-xcb.h>
 #include <xcb/composite.h>
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <optional>
 #include <vector>
@@ -84,38 +85,6 @@ namespace xcb {
     return value;
   }
 
-  static std::optional<xcb_window_t> getParentWindow(xcb_connection_t* connection, xcb_window_t window) {
-    xcb_query_tree_cookie_t cookie = xcb_query_tree(connection, window);
-    auto reply = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, cookie, nullptr) };
-    if (!reply) {
-      fprintf(stderr, "[Gamescope WSI] getParentWindow: xcb_query_tree failed for window 0x%x.\n", window);
-      return std::nullopt;
-    }
-    if (reply->root == window || reply->parent == reply->root)
-      return std::nullopt;
-    return reply->parent;
-  }
-
-  static bool isOverrideRedirect(xcb_connection_t* connection, xcb_window_t window) {
-    xcb_get_window_attributes_cookie_t cookie = xcb_get_window_attributes(connection, window);
-    auto reply = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, cookie, nullptr) };
-    if (!reply) {
-      fprintf(stderr, "[Gamescope WSI] isOverrideRedirect: xcb_get_window_attributes failed for window 0x%x.\n", window);
-      return false;
-    }
-    return reply->override_redirect;
-  }
-
-  static bool hasProperty(xcb_connection_t* connection, xcb_window_t window, xcb_atom_t atom) {
-    xcb_get_property_cookie_t cookie = xcb_get_property(connection, false, window, atom, XCB_GET_PROPERTY_TYPE_ANY, 0, 0);
-    auto reply = Reply<xcb_get_property_reply_t>{ xcb_get_property_reply(connection, cookie, nullptr) };
-    if (!reply) {
-      fprintf(stderr, "[Gamescope WSI] hasProperty: xcb_get_property failed for window 0x%x.\n", window);
-      return false;
-    }
-    return reply->type != XCB_NONE;
-  }
-
   static std::optional<xcb_window_t> getToplevelWindow(xcb_connection_t* connection, xcb_window_t window) {
     for (;;) {
       xcb_query_tree_cookie_t cookie = xcb_query_tree(connection, window);
@@ -186,29 +155,38 @@ namespace xcb {
     };
   }
 
-  static std::optional<VkExtent2D> getLargestObscuringChildWindowSize(xcb_connection_t* connection, xcb_window_t window) {
+  static VkExtent2D getLargestObscuringChildWindowSize(
+      xcb_connection_t* connection,
+      const xcb_query_tree_reply_t* treeReply,
+      const VkRect2D& ourRect) {
     VkExtent2D largestExtent = {};
+    if (!treeReply || treeReply->children_len == 0)
+      return largestExtent;
 
-    xcb_query_tree_cookie_t cookie = xcb_query_tree(connection, window);
-    auto reply = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, cookie, nullptr) };
+    xcb_window_t* children = xcb_query_tree_children(treeReply);
+    const uint32_t count = treeReply->children_len;
 
-    if (!reply) {
-      fprintf(stderr, "[Gamescope WSI] getLargestObscuringWindowSize: xcb_query_tree failed for window 0x%x.\n", window);
-      return std::nullopt;
+    // Pipeline all child attribute queries in a single round-trip.
+    std::array<xcb_get_window_attributes_cookie_t, 16> stackAttrCookies;
+    std::vector<xcb_get_window_attributes_cookie_t> heapAttrCookies;
+    xcb_get_window_attributes_cookie_t* attrCookies = stackAttrCookies.data();
+    if (count > stackAttrCookies.size()) {
+      heapAttrCookies.resize(count);
+      attrCookies = heapAttrCookies.data();
     }
 
-    auto ourRect = getWindowRect(connection, window);
-    if (!ourRect) {
-      fprintf(stderr, "[Gamescope WSI] getLargestObscuringWindowSize: getWindowRect failed for main window 0x%x.\n", window);
-      return std::nullopt;
-    }
+    for (uint32_t i = 0; i < count; i++)
+      attrCookies[i] = xcb_get_window_attributes(connection, children[i]);
 
-    xcb_window_t* children = xcb_query_tree_children(reply.get());
-    for (uint32_t i = 0; i < reply->children_len; i++) {
-      xcb_window_t child = children[i];
+    // Pipeline geometry queries for obscuring children in a single round-trip.
+    std::array<xcb_get_geometry_cookie_t, 16> stackGeomCookies;
+    std::vector<xcb_get_geometry_cookie_t> heapGeomCookies;
+    uint32_t geomCount = 0;
 
-      xcb_get_window_attributes_cookie_t attributeCookie = xcb_get_window_attributes(connection, child);
-      auto attributeReply = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, attributeCookie, nullptr) };
+    for (uint32_t i = 0; i < count; i++) {
+      auto attributeReply = Reply<xcb_get_window_attributes_reply_t>{
+        xcb_get_window_attributes_reply(connection, attrCookies[i], nullptr)
+      };
 
       const bool obscuring =
         attributeReply &&
@@ -216,10 +194,33 @@ namespace xcb {
         !attributeReply->override_redirect;
 
       if (obscuring) {
-        if (auto childRect = getWindowRect(connection, child)) {
-          VkRect2D clippedRect = clip(*ourRect, *childRect);
-          largestExtent = max(largestExtent, clippedRect.extent);
+        xcb_get_geometry_cookie_t geomCookie = xcb_get_geometry(connection, children[i]);
+        if (geomCount < stackGeomCookies.size() && heapGeomCookies.empty()) {
+          stackGeomCookies[geomCount++] = geomCookie;
+        } else {
+          if (heapGeomCookies.empty())
+            heapGeomCookies.assign(stackGeomCookies.begin(), stackGeomCookies.begin() + geomCount);
+          heapGeomCookies.push_back(geomCookie);
+          geomCount++;
         }
+      }
+    }
+
+    const xcb_get_geometry_cookie_t* geomCookies = heapGeomCookies.empty()
+      ? stackGeomCookies.data()
+      : heapGeomCookies.data();
+
+    for (uint32_t i = 0; i < geomCount; i++) {
+      auto geomReply = Reply<xcb_get_geometry_reply_t>{
+        xcb_get_geometry_reply(connection, geomCookies[i], nullptr)
+      };
+      if (geomReply) {
+        VkRect2D childRect = {
+          .offset = { geomReply->x, geomReply->y },
+          .extent = { geomReply->width, geomReply->height },
+        };
+        VkRect2D clippedRect = clip(ourRect, childRect);
+        largestExtent = max(largestExtent, clippedRect.extent);
       }
     }
 

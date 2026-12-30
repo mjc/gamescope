@@ -571,6 +571,32 @@ namespace GamescopeWSILayer {
   static std::mutex gamescopeSurfaceWindowsMutex;
   static std::vector<std::pair<xcb_connection_t*, xcb_window_t>> gamescopeSurfaceWindows;
 
+  template <typename T, size_t InlineCapacity = 4>
+  class SmallBuffer {
+  public:
+    explicit SmallBuffer(uint32_t count, const T& value = T{}) : m_size(count) {
+      if (count <= InlineCapacity) {
+        std::fill_n(m_inline.data(), count, value);
+        m_data = m_inline.data();
+      } else {
+        m_heap.assign(count, value);
+        m_data = m_heap.data();
+      }
+    }
+
+    T* data() { return m_data; }
+    const T* data() const { return m_data; }
+    uint32_t size() const { return m_size; }
+    T& operator[](uint32_t i) { return m_data[i]; }
+    const T& operator[](uint32_t i) const { return m_data[i]; }
+
+  private:
+    std::array<T, InlineCapacity> m_inline{};
+    std::vector<T> m_heap;
+    T* m_data = nullptr;
+    uint32_t m_size = 0;
+  };
+
   struct GamescopeSurfaceData {
     VkInstance instance;
     wl_display *display;
@@ -583,9 +609,11 @@ namespace GamescopeWSILayer {
     xcb_window_t window;
     GamescopeLayerClient::Flags flags;
     bool hdrOutput;
+    xcb_atom_t wineAllowFlipAtom = XCB_ATOM_NONE;
 
     // Cached for comparison.
     std::optional<VkRect2D> cachedWindowRect;
+    xcb_window_t cachedToplevelWindow = XCB_WINDOW_NONE;
 
     bool isWayland() const {
       // Is native Wayland?
@@ -605,16 +633,40 @@ namespace GamescopeWSILayer {
       if (isWayland())
         return true;
 
-      auto rect = xcb::getWindowRect(connection, window);
-      if (!rect) {
+      // Pipeline geometry, window tree, and (for SDR) _WINE_ALLOW_FLIP into a single round-trip.
+      xcb_get_geometry_cookie_t geomCookie = xcb_get_geometry(connection, window);
+      xcb_query_tree_cookie_t treeCookie = xcb_query_tree(connection, window);
+      std::optional<xcb_get_property_cookie_t> allowFlipCookie;
+      if (!hdrColorspace && wineAllowFlipAtom != XCB_ATOM_NONE) {
+        allowFlipCookie = xcb_get_property(
+          connection, false, window, wineAllowFlipAtom,
+          XCB_ATOM_CARDINAL, 0, sizeof(uint32_t) / sizeof(uint32_t));
+      }
+
+      auto geomReply = xcb::Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, geomCookie, nullptr) };
+      auto treeReply = xcb::Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, treeCookie, nullptr) };
+      xcb::Reply<xcb_get_property_reply_t> allowFlipReply;
+      if (allowFlipCookie)
+        allowFlipReply.reset(xcb_get_property_reply(connection, *allowFlipCookie, nullptr));
+
+      if (!geomReply) {
         fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
         return false;
       }
 
-      cachedWindowRect = *rect;
+      VkRect2D rect = {
+        .offset = { geomReply->x, geomReply->y },
+        .extent = { geomReply->width, geomReply->height },
+      };
+      cachedWindowRect = rect;
 
       if (wl_display_get_error(display))
         return false;
+
+      if (!treeReply) {
+        fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
+        return false;
+      }
 
       // Never bypass windows Wine presents offscreen to GDI-blit onto the
       // real toplevel: marked with _WINE_ALLOW_FLIP=0 or parented under
@@ -623,7 +675,13 @@ namespace GamescopeWSILayer {
       // toplevel is transiently unmapped and refusing there wedges games
       // polling for HDR formats.
       if (!hdrColorspace) {
-        auto allowFlip = xcb::getPropertyValue<uint32_t>(connection, window, "_WINE_ALLOW_FLIP");
+        std::optional<uint32_t> allowFlip;
+        if (allowFlipReply &&
+            allowFlipReply->type == XCB_ATOM_CARDINAL &&
+            xcb_get_property_value_length(allowFlipReply.get()) >= int(sizeof(uint32_t))) {
+          allowFlip = *reinterpret_cast<const uint32_t *>(xcb_get_property_value(allowFlipReply.get()));
+        }
+
         if (allowFlip) {
           if (*allowFlip == 0) {
 #if GAMESCOPE_WSI_BYPASS_DEBUG
@@ -631,31 +689,41 @@ namespace GamescopeWSILayer {
 #endif
             return false;
           }
-        } else if (auto parent = xcb::getParentWindow(connection, window)) {
-          auto parentRect = xcb::getWindowRect(connection, *parent);
-          if (parentRect && parentRect->extent.width == 1 && parentRect->extent.height == 1 &&
-              xcb::isOverrideRedirect(connection, *parent) &&
-              !xcb::hasProperty(connection, *parent, XCB_ATOM_WM_CLASS)) {
+        } else if (treeReply->root != window && treeReply->parent != treeReply->root && treeReply->parent != XCB_WINDOW_NONE) {
+          xcb_window_t parent = treeReply->parent;
+          xcb_get_geometry_cookie_t parentGeomCookie = xcb_get_geometry(connection, parent);
+          xcb_get_window_attributes_cookie_t parentAttrCookie = xcb_get_window_attributes(connection, parent);
+          xcb_get_property_cookie_t parentClassCookie = xcb_get_property(connection, false, parent, XCB_ATOM_WM_CLASS, XCB_GET_PROPERTY_TYPE_ANY, 0, 0);
+
+          auto parentGeom = xcb::Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, parentGeomCookie, nullptr) };
+          auto parentAttr = xcb::Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, parentAttrCookie, nullptr) };
+          auto parentClass = xcb::Reply<xcb_get_property_reply_t>{ xcb_get_property_reply(connection, parentClassCookie, nullptr) };
+
+          if (parentGeom && parentGeom->width == 1 && parentGeom->height == 1 &&
+              parentAttr && parentAttr->override_redirect &&
+              (!parentClass || parentClass->type == XCB_NONE)) {
 #if GAMESCOPE_WSI_BYPASS_DEBUG
-            fprintf(stderr, "[Gamescope WSI] Not bypassing: window 0x%x is parked under Wine dummy parent 0x%x.\n", window, *parent);
+            fprintf(stderr, "[Gamescope WSI] Not bypassing: window 0x%x is parked under Wine dummy parent 0x%x.\n", window, parent);
 #endif
             return false;
           }
         }
       }
 
-      auto largestObscuringWindowSize = xcb::getLargestObscuringChildWindowSize(connection, window);
-      auto toplevelWindow = xcb::getToplevelWindow(connection, window);
-      if (!largestObscuringWindowSize || !toplevelWindow) {
-        fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
-        return false;
+      xcb_window_t toplevelWindow = window;
+      if (treeReply->parent != treeReply->root) {
+        if (treeReply->parent == XCB_WINDOW_NONE) {
+          fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
+          return false;
+        }
+        auto foundToplevel = xcb::getToplevelWindow(connection, treeReply->parent);
+        if (!foundToplevel) {
+          fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
+          return false;
+        }
+        toplevelWindow = *foundToplevel;
       }
-
-      auto toplevelRect = xcb::getWindowRect(connection, *toplevelWindow);
-      if (!toplevelRect) {
-        fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
-        return false;
-      }
+      cachedToplevelWindow = toplevelWindow;
 
       // Some games do things like have a 1280x800 top-level window and
       // a 1280x720 child window for "fullscreen".
@@ -664,12 +732,14 @@ namespace GamescopeWSILayer {
       if (!!(flags & GamescopeLayerClient::Flag::ForceBypass))
         return true;
 
+      VkExtent2D largestObscuringWindowSize = xcb::getLargestObscuringChildWindowSize(connection, treeReply.get(), rect);
+
       // If we have any child windows obscuring us bigger than 1x1,
       // then we cannot flip.
       // (There can be dummy composite redirect windows and whatever.)
-      if (largestObscuringWindowSize->width > 1 || largestObscuringWindowSize->height > 1) {
+      if (largestObscuringWindowSize.width > 1 || largestObscuringWindowSize.height > 1) {
 #if GAMESCOPE_WSI_BYPASS_DEBUG
-        fprintf(stderr, "[Gamescope WSI] Largest obscuring window size: %u %u\n", largestObscuringWindowSize->width, largestObscuringWindowSize->height);
+        fprintf(stderr, "[Gamescope WSI] Largest obscuring window size: %u %u\n", largestObscuringWindowSize.width, largestObscuringWindowSize.height);
 #endif
         return false;
       }
@@ -682,19 +752,26 @@ namespace GamescopeWSILayer {
       //
       // Ignore a 1x1 toplevel: winex11 represents an empty window rect as
       // a 1x1 X window, so it's not a real size to validate against.
-      if (*toplevelWindow != window &&
-          (toplevelRect->extent.width > 1 || toplevelRect->extent.height > 1)) {
-        if (iabs(rect->offset.x) > 1 ||
-            iabs(rect->offset.y) > 1 ||
-            iabs(int32_t(toplevelRect->extent.width)  - int32_t(rect->extent.width)) > 2 ||
-            iabs(int32_t(toplevelRect->extent.height) - int32_t(rect->extent.height)) > 2) {
-  #if GAMESCOPE_WSI_BYPASS_DEBUG
-          fprintf(stderr, "[Gamescope WSI] Not within 1px margin of error. Offset: %d %d Extent: %u %u vs %u %u\n",
-            rect->offset.x, rect->offset.y,
-            toplevelRect->extent.width, toplevelRect->extent.height,
-            rect->extent.width, rect->extent.height);
-  #endif
+      if (toplevelWindow != window) {
+        auto toplevelRect = xcb::getWindowRect(connection, toplevelWindow);
+        if (!toplevelRect) {
+          fprintf(stderr, "[Gamescope WSI] canBypassXWayland: failed to get window info for window 0x%x.\n", window);
           return false;
+        }
+
+        if (toplevelRect->extent.width > 1 || toplevelRect->extent.height > 1) {
+          if (iabs(rect.offset.x) > 1 ||
+              iabs(rect.offset.y) > 1 ||
+              iabs(int32_t(toplevelRect->extent.width)  - int32_t(rect.extent.width)) > 2 ||
+              iabs(int32_t(toplevelRect->extent.height) - int32_t(rect.extent.height)) > 2) {
+#if GAMESCOPE_WSI_BYPASS_DEBUG
+            fprintf(stderr, "[Gamescope WSI] Not within 1px margin of error. Offset: %d %d Extent: %u %u vs %u %u\n",
+              rect.offset.x, rect.offset.y,
+              toplevelRect->extent.width, toplevelRect->extent.height,
+              rect.extent.width, rect.extent.height);
+#endif
+            return false;
+          }
         }
       }
 
@@ -707,7 +784,7 @@ namespace GamescopeWSILayer {
             otherWindows.push_back(otherWindow);
         }
       }
-      if (xcb::anyWindowInToplevel(connection, std::move(otherWindows), *toplevelWindow)) {
+      if (!otherWindows.empty() && xcb::anyWindowInToplevel(connection, std::move(otherWindows), toplevelWindow)) {
 #if GAMESCOPE_WSI_BYPASS_DEBUG
         fprintf(stderr, "[Gamescope WSI] Not bypassing: window 0x%x shares its toplevel with another surface.\n", window);
 #endif
@@ -736,6 +813,7 @@ namespace GamescopeWSILayer {
     VkExtent2D extent;
     uint32_t serverId = 0;
     bool isHdrColorspace = false;
+    xcb_window_t sentOverrideToplevel = XCB_WINDOW_NONE;
     std::unique_ptr<std::atomic<bool>> retired = std::make_unique<std::atomic<bool>>(false);
     bool presentTimingEnabled = false;
     PresentTimingQueue timingQueue;
@@ -1437,6 +1515,8 @@ namespace GamescopeWSILayer {
       if (auto prop = xcb::getPropertyValue<uint32_t>(connection, "GAMESCOPE_HDR_OUTPUT_FEEDBACK"sv))
         hdrOutput = !!*prop;
 
+      xcb_atom_t wineAllowFlipAtom = xcb::getAtom(connection, "_WINE_ALLOW_FLIP"sv).value_or(XCB_ATOM_NONE);
+
       wl_display_flush(gamescopeInstance->display);
 
       VkWaylandSurfaceCreateInfoKHR waylandCreateInfo = {
@@ -1473,15 +1553,16 @@ namespace GamescopeWSILayer {
 
       fprintf(stderr, "[Gamescope WSI] Made gamescope surface for xid: 0x%x\n", window);
       auto gamescopeSurface = gamescopeSurfaces.create(surface, GamescopeSurfaceData {
-        .instance        = instance,
-        .display         = gamescopeInstance->display,
-        .fallbackSurface = fallbackSurface,
-        .surface         = waylandSurface,
-        .isNativeSurface = false,
-        .connection      = connection,
-        .window          = window,
-        .flags           = flags,
-        .hdrOutput       = hdrOutput,
+        .instance          = instance,
+        .display           = gamescopeInstance->display,
+        .fallbackSurface   = fallbackSurface,
+        .surface           = waylandSurface,
+        .isNativeSurface   = false,
+        .connection        = connection,
+        .window            = window,
+        .flags             = flags,
+        .hdrOutput         = hdrOutput,
+        .wineAllowFlipAtom = wineAllowFlipAtom,
       });
       if (!gamescopeSurface) {
         pDispatch.DestroySurfaceKHR(instance, fallbackSurface, pAllocator);
@@ -1915,28 +1996,41 @@ namespace GamescopeWSILayer {
             VkQueue                    queue,
       const VkPresentInfoKHR*          pPresentInfo) {
       VkPresentInfoKHR presentInfo = *pPresentInfo;
+      const uint32_t swapchainCount = presentInfo.swapchainCount;
 
       auto pPresentTimes = vkroots::FindInChain<const VkPresentTimesInfoGOOGLE>(&presentInfo);
       auto pPresentTimings = vkroots::FindInChain<const VkPresentTimingsInfoEXT>(&presentInfo);
       auto pPresentIds = vkroots::FindInChain<const VkPresentIdKHR>(&presentInfo);
       auto pPresentIds2 = vkroots::FindInChain<const VkPresentId2KHR>(&presentInfo);
-      if (pPresentTimings && pPresentTimings->pTimingInfos && CanSplit(presentInfo)) {
-        bool layer = false, native = false;
-        for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-          if (gamescopeSwapchains.find(presentInfo.pSwapchains[i]))
-            layer = true;
-          else
-            native = true;
-        }
-        if (layer && native)
-          return PresentSwapchains(pDispatch, queue, pPresentInfo);
-      }
+
+      // Single lookup pass for all swapchains and surfaces to avoid repeated ObjectMap locks.
+      SmallBuffer<GamescopeSwapchainData*> swapchains(swapchainCount, nullptr);
+      SmallBuffer<GamescopeSurfaceData*> surfaces(swapchainCount, nullptr);
       bool anyLayer = false;
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
+      bool allLayer = true;
+      GamescopeSurfaceData* firstSurface = nullptr;
+
+      for (uint32_t i = 0; i < swapchainCount; i++) {
         auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
+        swapchains[i] = swapchain;
+        if (swapchain) {
+          anyLayer = true;
+          auto surface = gamescopeSurfaces.find(swapchain->surface);
+          surfaces[i] = surface;
+          if (!firstSurface && surface)
+            firstSurface = surface;
+        } else {
+          allLayer = false;
+        }
+      }
+
+      if (pPresentTimings && pPresentTimings->pTimingInfos && anyLayer && !allLayer && CanSplit(presentInfo))
+        return PresentSwapchains(pDispatch, queue, pPresentInfo);
+
+      for (uint32_t i = 0; i < swapchainCount; i++) {
+        auto swapchain = swapchains[i];
         if (!swapchain)
           continue;
-        anyLayer = true;
         // The Xwayland path keeps presenting without the gamescope connection.
         const bool lost = waylandPumpEvents(swapchain->display, swapchain->eventQueue, swapchain->globalsQueue) < 0 &&
           (swapchain->isWayland || swapchain->isBypassingXWayland);
@@ -1978,8 +2072,8 @@ namespace GamescopeWSILayer {
       };
 
       // Refuse before any slot is taken. The compositor must never see it.
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-        auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
+      for (uint32_t i = 0; i < swapchainCount; i++) {
+        auto swapchain = swapchains[i];
         if (!swapchain)
           continue;
         if (auto *timing = timingRequest(i, swapchain); timing && timing->presentStageQueries) {
@@ -1995,10 +2089,10 @@ namespace GamescopeWSILayer {
         return PresentWithoutImage(pDispatch, queue, pPresentInfo, VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
       }
 
-      std::vector<uint64_t> timingSerials(presentInfo.swapchainCount, 0);
-      std::vector<bool> timingArmed(presentInfo.swapchainCount, false);
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-        auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
+      SmallBuffer<uint64_t> timingSerials(swapchainCount, 0);
+      SmallBuffer<uint8_t> timingArmed(swapchainCount, 0);
+      for (uint32_t i = 0; i < swapchainCount; i++) {
+        auto swapchain = swapchains[i];
         if (!swapchain)
           continue;
         if (auto *pTiming = timingRequest(i, swapchain)) {
@@ -2017,12 +2111,12 @@ namespace GamescopeWSILayer {
           } else if (serial || target) {
             if (!serial)
               serial = swapchain->timingQueue.nextSerial();
-            timingArmed[i] = true;
+            timingArmed[i] = 1;
             gamescope_swapchain_set_present_timing(swapchain->object, serial >> 32, uint32_t(serial),
               timing.targetTime >> 32, uint32_t(timing.targetTime), timing.flags);
           }
         } else if (pPresentTimes && pPresentTimes->pTimes) {
-          assert(pPresentTimes->swapchainCount == presentInfo.swapchainCount);
+          assert(pPresentTimes->swapchainCount == swapchainCount);
 
 #if GAMESCOPE_WSI_DISPLAY_TIMING_DEBUG
           fprintf(stderr, "[Gamescope WSI] QueuePresentKHR: presentID: %u - desiredPresentTime: %lu - now: %lu\n", pPresentTimes->pTimes[i].presentID, pPresentTimes->pTimes[i].desiredPresentTime, getTimeMonotonic());
@@ -2036,16 +2130,7 @@ namespace GamescopeWSILayer {
       ChainRemoval<VkPresentTimingsInfoEXT> removeTiming(&presentInfo);
 
       // All VkSurfaceKHR's come from the same VkInstance, so we only need to check one surface.
-      bool frameLimiterAware = [&]() {
-        for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-          if (auto gamescopeSwapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i])) {
-              auto gamescopeSurface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
-              if (gamescopeSurface)
-                return gamescopeSurface->frameLimiterAware();
-          }
-        }
-        return false;
-      }();
+      bool frameLimiterAware = firstSurface ? firstSurface->frameLimiterAware() : false;
 
       // Grab the actual intended present modes.
       std::optional<VkSwapchainPresentModeInfoEXT> oOriginalPresentModeInfo;
@@ -2054,18 +2139,15 @@ namespace GamescopeWSILayer {
         oOriginalPresentModeInfo = *pPresentModeInfo;
 
       ChainRemoval<VkSwapchainPresentModeInfoEXT> removeModes(&presentInfo);
-      std::vector<VkPresentModeKHR> driverModes;
-      bool allLayer = true;
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-        auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
-        allLayer &= swapchain != nullptr;
-        driverModes.push_back(swapchain ? VK_PRESENT_MODE_MAILBOX_KHR :
-          (oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : VK_PRESENT_MODE_MAX_ENUM_KHR));
+      SmallBuffer<VkPresentModeKHR> driverModes(swapchainCount, VK_PRESENT_MODE_MAX_ENUM_KHR);
+      for (uint32_t i = 0; i < swapchainCount; i++) {
+        driverModes[i] = swapchains[i] ? VK_PRESENT_MODE_MAILBOX_KHR :
+          (oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : VK_PRESENT_MODE_MAX_ENUM_KHR);
       }
       VkSwapchainPresentModeInfoEXT driverModeInfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
         .pNext = presentInfo.pNext,
-        .swapchainCount = presentInfo.swapchainCount,
+        .swapchainCount = swapchainCount,
         .pPresentModes = driverModes.data(),
       };
       // Without an explicit mode for a non-layer swapchain, leave its creation
@@ -2074,40 +2156,35 @@ namespace GamescopeWSILayer {
         presentInfo.pNext = &driverModeInfo;
 
       // After the pump, so the state reflects events received this frame.
-      bool forceFifo = [&]() {
-        for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-          if (auto gamescopeSwapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i])) {
-            if (auto gamescopeSurface = gamescopeSurfaces.find(gamescopeSwapchain->surface))
-              return gamescopeIsForcingFifo(gamescopeSurface->waylandObjects);
-          }
-        }
-        return false;
-      }();
+      bool forceFifo = firstSurface ? gamescopeIsForcingFifo(firstSurface->waylandObjects) : false;
 
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-        if (auto gamescopeSwapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i])) {
-          auto gamescopeSurface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
-          if (gamescopeSwapchain->isWayland || gamescopeSwapchain->isBypassingXWayland) {
-            if (!gamescopeSwapchain->isWayland) {
+      for (uint32_t i = 0; i < swapchainCount; i++) {
+        auto gamescopeSwapchain = swapchains[i];
+        if (!gamescopeSwapchain)
+          continue;
+        auto gamescopeSurface = surfaces[i];
+        if (gamescopeSwapchain->isWayland || gamescopeSwapchain->isBypassingXWayland) {
+          if (!gamescopeSwapchain->isWayland && gamescopeSurface) {
+            if (gamescopeSwapchain->sentOverrideToplevel == XCB_WINDOW_NONE ||
+                gamescopeSwapchain->sentOverrideToplevel != gamescopeSurface->cachedToplevelWindow) {
               gamescope_swapchain_override_window_content(gamescopeSwapchain->object, gamescopeSwapchain->serverId, gamescopeSurface->window);
+              gamescopeSwapchain->sentOverrideToplevel = gamescopeSurface->cachedToplevelWindow;
             }
-            VkPresentModeKHR presentMode = oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : gamescopeSwapchain->presentMode;
-            if (forceFifo && !frameLimiterAware)
-              presentMode = VK_PRESENT_MODE_FIFO_KHR;
-            gamescope_swapchain_set_present_mode(gamescopeSwapchain->object, uint32_t(presentMode));
           }
+          VkPresentModeKHR presentMode = oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : gamescopeSwapchain->presentMode;
+          if (forceFifo && !frameLimiterAware)
+            presentMode = VK_PRESENT_MODE_FIFO_KHR;
+          gamescope_swapchain_set_present_mode(gamescopeSwapchain->object, uint32_t(presentMode));
         }
       }
 
-      std::vector<VkResult> driverResults(presentInfo.swapchainCount, VK_SUCCESS);
+      SmallBuffer<VkResult> driverResults(presentInfo.pResults ? 0u : swapchainCount, VK_SUCCESS);
       if (!presentInfo.pResults)
         presentInfo.pResults = driverResults.data();
       VkResult result = pDispatch.QueuePresentKHR(queue, &presentInfo);
       const bool driverFailed = result < VK_SUCCESS;
 
-      for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
-        VkSwapchainKHR swapchain = presentInfo.pSwapchains[i];
-
+      for (uint32_t i = 0; i < swapchainCount; i++) {
         const bool swapchainDriverFailed = presentInfo.pResults[i] < VK_SUCCESS;
         auto UpdateSwapchainResult = [&](VkResult newResult) {
           if (!swapchainDriverFailed)
@@ -2116,7 +2193,7 @@ namespace GamescopeWSILayer {
             result = MergePresentResults(result, newResult);
         };
 
-        if (auto gamescopeSwapchain = gamescopeSwapchains.find(swapchain)) {
+        if (auto gamescopeSwapchain = swapchains[i]) {
           if (timingArmed[i] && presentInfo.pResults[i] < VK_SUCCESS)
             gamescope_swapchain_set_present_timing(gamescopeSwapchain->object, 0, 0, 0, 0, 0);
           if (timingSerials[i] && presentInfo.pResults[i] < VK_SUCCESS) {
@@ -2132,7 +2209,7 @@ namespace GamescopeWSILayer {
               UpdateSwapchainResult(VK_ERROR_OUT_OF_DATE_KHR);
           }
 
-          auto gamescopeSurface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
+          auto gamescopeSurface = surfaces[i];
           if (!gamescopeSurface) {
             fprintf(stderr, "[Gamescope WSI] QueuePresentKHR: Surface for swapchain %u was already destroyed. (App use after free).\n", i);
             abort();
