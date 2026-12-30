@@ -782,6 +782,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(CreateGraphicsPipelines) \
 	VK_FUNC(CreateImage) \
 	VK_FUNC(CreateImageView) \
+	VK_FUNC(CreatePipelineCache) \
 	VK_FUNC(CreatePipelineLayout) \
 	VK_FUNC(CreateQueryPool) \
 	VK_FUNC(CreateSampler) \
@@ -797,6 +798,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(DestroyImage) \
 	VK_FUNC(DestroyImageView) \
 	VK_FUNC(DestroyPipeline) \
+	VK_FUNC(DestroyPipelineCache) \
 	VK_FUNC(DestroySemaphore) \
 	VK_FUNC(DestroyPipelineLayout) \
 	VK_FUNC(DestroySampler) \
@@ -883,6 +885,8 @@ public:
 	inline uint32_t generalQueueFamily() {return m_generalQueueFamily;}
 	inline VkBuffer uploadBuffer() {return m_uploadBuffer;}
 	inline VkPipelineLayout pipelineLayout() {return m_pipelineLayout;}
+	inline VkPipelineCache pipelineCache() {return m_pipelineCache;}
+	inline uint32_t uploadAlignment() const {return m_uUploadAlignment;}
 	inline int drmRenderFd() {return m_drmRendererFd;}
 	inline bool supportsModifiers() {return m_bSupportsModifiers;}
 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
@@ -939,6 +943,7 @@ protected:
 	VkSampler m_ycbcrSampler = VK_NULL_HANDLE;
 	VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
+	VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
 	VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
 	VkCommandPool m_commandPool = VK_NULL_HANDLE;
 	VkCommandPool m_generalCommandPool = VK_NULL_HANDLE;
@@ -959,7 +964,7 @@ protected:
 
 	VkPhysicalDeviceMemoryProperties m_memoryProperties;
 
-	std::unordered_map< SamplerState, VkSampler > m_samplerCache;
+	std::array<VkSampler, 4> m_samplerCache = {};
 	std::array<VkShaderModule, SHADER_TYPE_COUNT> m_shaderModules;
 	std::unordered_map<PipelineInfo_t, VkPipeline> m_pipelineMap;
 	std::mutex m_pipelineMutex;
@@ -978,8 +983,17 @@ protected:
 
 	VkSemaphore m_scratchTimelineSemaphore;
 	std::atomic<uint64_t> m_submissionSeqNo = { 0 };
+	std::atomic<uint64_t> m_completedSeqNo = { 0 };
 	std::vector<std::unique_ptr<CVulkanCmdBuffer>> m_unusedCmdBufs;
 	std::map<uint64_t, std::unique_ptr<CVulkanCmdBuffer>> m_pendingCmdBufs;
+
+	void updateCompletedSeqNo( uint64_t ulSeqNo )
+	{
+		uint64_t ulPrev = m_completedSeqNo.load( std::memory_order_relaxed );
+		while ( ulSeqNo > ulPrev && !m_completedSeqNo.compare_exchange_weak( ulPrev, ulSeqNo, std::memory_order_relaxed ) )
+		{
+		}
+	}
 
 private:
 	std::vector<VkExtensionProperties> m_supportedExts;
@@ -993,6 +1007,8 @@ struct TextureState
 	bool needsPresentLayout : 1;
 	bool needsExport : 1;
 	bool needsImport : 1;
+	bool usedAsSrc : 1;
+	bool usedAsDst : 1;
 
 	TextureState()
 	{
@@ -1001,6 +1017,8 @@ struct TextureState
 		needsPresentLayout = false;
 		needsExport = false;
 		needsImport = false;
+		usedAsSrc = false;
+		usedAsDst = false;
 	}
 };
 
@@ -1033,6 +1051,7 @@ public:
 	void copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst);
 	void copyImageRegions(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst, std::span<const VkImageCopy> regions);
 	void copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, uint32_t stride, gamescope::Rc<CVulkanTexture> dst);
+	void copyBufferToLutImages(VkBuffer buffer, VkDeviceSize offset1d, gamescope::Rc<CVulkanTexture> lut1d, VkDeviceSize offset3d, gamescope::Rc<CVulkanTexture> lut3d);
 	void clearImage(gamescope::Rc<CVulkanTexture> dst, const VkClearColorValue &color);
 
 

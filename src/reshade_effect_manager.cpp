@@ -44,6 +44,7 @@ public:
     ReshadeUniform(const reshadefx::uniform_info& info);
     virtual ~ReshadeUniform() {};
 
+    virtual bool isStatic() const { return false; }
     virtual void update(void* mappedBuffer) = 0;
 
 protected:
@@ -190,13 +191,16 @@ private:
     uint32_t size;
     std::string name;
     reshadefx::type type;
-    std::variant<std::monostate, std::vector<float>, std::vector<int32_t>, std::vector<uint32_t>> defaultValue;
+    bool hasDefaultValue = false;
+    std::array<uint32_t, 16> defaultData = {};
+    size_t defaultByteSize = 0;
 };
 
 class DataUniform : public ReshadeUniform
 {
 public:
     DataUniform(reshadefx::uniform_info uniformInfo);
+    bool isStatic() const override { return true; }
     virtual void update(void* mappedBuffer) override;
     virtual ~DataUniform();
 };
@@ -519,20 +523,27 @@ RuntimeUniform::RuntimeUniform(reshadefx::uniform_info uniformInfo)
         defaultValueAnnotation != uniformInfo.annotations.end())
     {
         reshadefx::constant value = defaultValueAnnotation->value;
+        const uint32_t components = std::min<uint32_t>(type.components(), uint32_t(defaultData.size()));
         if (type.is_floating_point()) {
-            defaultValue = std::vector<float>(value.as_float, value.as_float + type.components());
+            defaultByteSize = components * sizeof(float);
+            std::memcpy(defaultData.data(), value.as_float, defaultByteSize);
+            hasDefaultValue = true;
             reshade_log.debugf("Found float* runtime uniform %s of size %d\n", name.c_str(), type.components());
         } else if (type.is_boolean()) {
-            defaultValue = std::vector<uint32_t>(value.as_uint, value.as_uint + type.components());
+            defaultByteSize = components * sizeof(uint32_t);
+            std::memcpy(defaultData.data(), value.as_uint, defaultByteSize);
+            hasDefaultValue = true;
             reshade_log.debugf("Found bool* runtime uniform %s of size %d\n", name.c_str(), type.components());
         } else if (type.is_numeric()) {
+            defaultByteSize = components * sizeof(uint32_t);
             if (type.is_signed()) {
-                defaultValue = std::vector<int32_t>(value.as_int, value.as_int + type.components());
+                std::memcpy(defaultData.data(), value.as_int, defaultByteSize);
                 reshade_log.debugf("Found int32_t* runtime uniform %s of size %d\n", name.c_str(), type.components());
             } else {
-                defaultValue = std::vector<uint32_t>(value.as_uint, value.as_uint + type.components());
+                std::memcpy(defaultData.data(), value.as_uint, defaultByteSize);
                 reshade_log.debugf("Found uint32_t* runtime uniform %s of size %d\n", name.c_str(), type.components());
             }
+            hasDefaultValue = true;
         } else {
             reshade_log.errorf("Tried to create a runtime uniform variable of an unsupported type\n");
         }
@@ -540,7 +551,6 @@ RuntimeUniform::RuntimeUniform(reshadefx::uniform_info uniformInfo)
 }
 void RuntimeUniform::update(void* mappedBuffer)
 {
-    std::variant<std::monostate, std::vector<float>, std::vector<int32_t>, std::vector<uint32_t>> value;
     uint8_t* wl_value = nullptr;
 
     std::lock_guard<std::mutex> lock(g_runtimeUniformsMutex);
@@ -550,49 +560,25 @@ void RuntimeUniform::update(void* mappedBuffer)
     }
 
     if (wl_value) {
+        const uint32_t components = type.components();
         if (type.is_floating_point()) {
-            value = std::vector<float>();
-            float *float_value = nullptr;
-            uint8_array_for_each(float_value, wl_value, type.components() * sizeof(float)) {
-                std::get<std::vector<float>>(value).push_back(*float_value);
-            }
+            std::memcpy(static_cast<uint8_t*>(mappedBuffer) + offset, wl_value, components * sizeof(float));
+            return;
         } else if (type.is_boolean()) {
-            // convert to a uint32_t vector, that's how the reshade uniform code understands booleans
-            value = std::vector<uint32_t>();
-            uint8_t *bool_value = nullptr;
-            uint8_array_for_each(bool_value, wl_value, type.components() * sizeof(uint8_t)) {
-                std::get<std::vector<uint32_t>>(value).push_back(*bool_value);
-            }
+            std::array<uint32_t, 16> boolBuf{};
+            const uint32_t n = std::min<uint32_t>(components, uint32_t(boolBuf.size()));
+            for (uint32_t i = 0; i < n; i++)
+                boolBuf[i] = wl_value[i];
+            std::memcpy(static_cast<uint8_t*>(mappedBuffer) + offset, boolBuf.data(), n * sizeof(uint32_t));
+            return;
         } else if (type.is_numeric()) {
-            if (type.is_signed()) {
-                value = std::vector<int32_t>();
-                int32_t *int_value = nullptr;
-                uint8_array_for_each(int_value, wl_value, type.components() * sizeof(int32_t)) {
-                    std::get<std::vector<int32_t>>(value).push_back(*int_value);
-                }
-            } else {
-                value = std::vector<uint32_t>();
-                uint32_t *uint_value = nullptr;
-                uint8_array_for_each(uint_value, wl_value, type.components() * sizeof(uint32_t)) {
-                    std::get<std::vector<uint32_t>>(value).push_back(*uint_value);
-                }
-            }
+            std::memcpy(static_cast<uint8_t*>(mappedBuffer) + offset, wl_value, components * sizeof(uint32_t));
+            return;
         }
     }
 
-    if (std::holds_alternative<std::monostate>(value)) {
-        value = defaultValue;
-    }
-
-    if (std::holds_alternative<std::vector<float>>(value)) {
-        std::vector<float>& vec = std::get<std::vector<float>>(value);
-        std::memcpy((uint8_t*) mappedBuffer + offset, vec.data(), vec.size() * sizeof(float));
-    } else if (std::holds_alternative<std::vector<int32_t>>(value)) {
-        std::vector<int32_t>& vec = std::get<std::vector<int32_t>>(value);
-        std::memcpy((uint8_t*) mappedBuffer + offset, vec.data(), vec.size() * sizeof(int32_t));
-    } else if (std::holds_alternative<std::vector<uint32_t>>(value)) {
-        std::vector<uint32_t>& vec = std::get<std::vector<uint32_t>>(value);
-        std::memcpy((uint8_t*) mappedBuffer + offset, vec.data(), vec.size() * sizeof(uint32_t));
+    if (hasDefaultValue) {
+        std::memcpy(static_cast<uint8_t*>(mappedBuffer) + offset, defaultData.data(), defaultByteSize);
     }
 }
 RuntimeUniform::~RuntimeUniform()
@@ -881,6 +867,9 @@ ReshadeEffectPipeline::ReshadeEffectPipeline()
 
 ReshadeEffectPipeline::~ReshadeEffectPipeline()
 {
+    if (!m_device)
+        return;
+
     m_device->waitIdle();
 
     for (auto& pipeline : m_pipelines)
@@ -894,22 +883,30 @@ ReshadeEffectPipeline::~ReshadeEffectPipeline()
     m_uniforms.clear();
 
     m_textures.clear();
-    m_rt = nullptr;
+    for (auto& slot : m_slots)
+    {
+        slot.rt = nullptr;
+        slot.cmdBuffer = std::nullopt;
+    }
 
-    m_cmdBuffer = std::nullopt;
+    m_timelineSemaphore = nullptr;
 
-    m_device->vk.DestroyBuffer(m_device->device(), m_buffer, nullptr);
-    m_device->vk.FreeMemory(m_device->device(), m_bufferMemory, nullptr);
+    if (m_buffer != VK_NULL_HANDLE)
+        m_device->vk.DestroyBuffer(m_device->device(), m_buffer, nullptr);
+    if (m_bufferMemory != VK_NULL_HANDLE)
+        m_device->vk.FreeMemory(m_device->device(), m_bufferMemory, nullptr);
     m_mappedPtr = nullptr;
 
     for (uint32_t i = 0; i < GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT; i++)
     {
-        m_device->vk.FreeDescriptorSets(m_device->device(), m_descriptorPool, 1, &m_descriptorSets[i]);
-        m_device->vk.DestroyDescriptorSetLayout(m_device->device(), m_descriptorSetLayouts[i], nullptr);
+        if (m_descriptorSetLayouts[i] != VK_NULL_HANDLE)
+            m_device->vk.DestroyDescriptorSetLayout(m_device->device(), m_descriptorSetLayouts[i], nullptr);
     }
 
-    m_device->vk.DestroyDescriptorPool(m_device->device(), m_descriptorPool, nullptr);
-    m_device->vk.DestroyPipelineLayout(m_device->device(), m_pipelineLayout, nullptr);
+    if (m_descriptorPool != VK_NULL_HANDLE)
+        m_device->vk.DestroyDescriptorPool(m_device->device(), m_descriptorPool, nullptr);
+    if (m_pipelineLayout != VK_NULL_HANDLE)
+        m_device->vk.DestroyPipelineLayout(m_device->device(), m_pipelineLayout, nullptr);
 }
 
 bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &key)
@@ -994,33 +991,39 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 	auto& technique = m_module->techniques[key.techniqueIdx];
 	reshade_log.infof("Using technique: %s\n", technique.name.c_str());
 
-    // Allocate command buffers
+    // Allocate ring-buffered command buffers
     {
+        VkCommandBuffer cmdBuffers[kFrameSlots] = {};
 		VkCommandBufferAllocateInfo commandBufferAllocateInfo =
         {
 			.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 			.commandPool        = device->generalCommandPool(),
 			.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-			.commandBufferCount = 1
+			.commandBufferCount = kFrameSlots,
 		};
 
-        VkCommandBuffer cmdBuffer = VK_NULL_HANDLE;
-		VkResult result = device->vk.AllocateCommandBuffers(device->device(), &commandBufferAllocateInfo, &cmdBuffer);
+		VkResult result = device->vk.AllocateCommandBuffers(device->device(), &commandBufferAllocateInfo, cmdBuffers);
 		if (result != VK_SUCCESS)
 		{
 			reshade_log.errorf("vkAllocateCommandBuffers failed");
 			return false;
 		}
 
-        m_cmdBuffer.emplace(device, cmdBuffer, device->generalQueue(), device->generalQueueFamily());
+        for (uint32_t s = 0; s < kFrameSlots; s++)
+            m_slots[s].cmdBuffer.emplace(device, cmdBuffers[s], device->generalQueue(), device->generalQueueFamily());
     }
 
-    // Create Uniform Buffer
+    m_timelineSemaphore = device->CreateTimelineSemaphore(0, false);
+
+    // Create ring-buffered Uniform Buffer
     {
+        m_uboSize = std::max<uint32_t>(m_module->total_uniform_size, 16u);
+        m_uboStride = align<uint32_t>(m_uboSize, device->uploadAlignment());
+
         VkBufferCreateInfo bufferCreateInfo =
         {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size  = m_module->total_uniform_size,
+            .size  = VkDeviceSize(m_uboStride) * kFrameSlots,
             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
         };
 
@@ -1048,7 +1051,7 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             reshade_log.errorf("vkAllocateMemory failed");
             return false;
         }
-        device->vk.BindBufferMemory(device->device(), m_buffer, m_bufferMemory, 0);
+        result = device->vk.BindBufferMemory(device->device(), m_buffer, m_bufferMemory, 0);
         if (result != VK_SUCCESS)
         {
             reshade_log.errorf("vkBindBufferMemory failed");
@@ -1061,20 +1064,36 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             reshade_log.errorf("vkMapMemory failed");
             return false;
         }
+        std::memset(m_mappedPtr, 0, size_t(m_uboStride) * kFrameSlots);
     }
 
-    // Create Uniforms
-    m_uniforms = createReshadeUniforms(*m_module, &m_flags);
-
-    // Create Textures
+    // Create Uniforms; initialize static DataUniforms once across all UBO slices.
     {
-        m_rt = new CVulkanTexture();
+        auto allUniforms = createReshadeUniforms(*m_module, &m_flags);
+        for (auto& uniform : allUniforms)
+        {
+            if (uniform->isStatic())
+            {
+                for (uint32_t s = 0; s < kFrameSlots; s++)
+                    uniform->update(static_cast<uint8_t*>(m_mappedPtr) + size_t(s) * m_uboStride);
+            }
+            else
+            {
+                m_uniforms.push_back(std::move(uniform));
+            }
+        }
+    }
+
+    // Create ring-buffered output RTs
+    for (uint32_t s = 0; s < kFrameSlots; s++)
+    {
+        m_slots[s].rt = new CVulkanTexture();
         CVulkanTexture::createFlags flags;
         flags.bSampled = true;
         flags.bStorage = true;
         flags.bColorAttachment = true;
 
-        bool ret = m_rt->BInit(m_key.bufferWidth, m_key.bufferHeight, 1, VulkanFormatToDRM(m_key.bufferFormat), flags, nullptr);
+        bool ret = m_slots[s].rt->BInit(m_key.bufferWidth, m_key.bufferHeight, 1, VulkanFormatToDRM(m_key.bufferFormat), flags, nullptr);
         assert(ret);
     }
 
@@ -1179,10 +1198,10 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 
                 memcpy(scratchPtr, pixels, size);
 
-                m_cmdBuffer->reset();
-                m_cmdBuffer->begin();
-                m_cmdBuffer->copyBufferToImage(scratchBuffer, 0, 0, texture);
-                device->submitInternal(&*m_cmdBuffer);
+                m_slots[0].cmdBuffer->reset();
+                m_slots[0].cmdBuffer->begin();
+                m_slots[0].cmdBuffer->copyBufferToImage(scratchBuffer, 0, 0, texture);
+                device->submitInternal(&*m_slots[0].cmdBuffer);
                 device->waitIdle(false);
 
                 free(data);
@@ -1192,8 +1211,8 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
         }
         else if (texture)
         {
-            m_cmdBuffer->reset();
-            m_cmdBuffer->begin();
+            m_slots[0].cmdBuffer->reset();
+            m_slots[0].cmdBuffer->begin();
             VkClearColorValue clearColor{};
             VkImageSubresourceRange range =
             {
@@ -1203,11 +1222,11 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
                 .baseArrayLayer = 0,
                 .layerCount = 1,
             };
-            m_cmdBuffer->prepareDestImage(texture.get());
-            m_cmdBuffer->insertBarrier();
-            device->vk.CmdClearColorImage(m_cmdBuffer->rawBuffer(), texture->vkImage(), VK_IMAGE_LAYOUT_GENERAL, &clearColor, 1, &range);
-            m_cmdBuffer->markDirty(texture.get());
-            device->submitInternal(&*m_cmdBuffer);
+            m_slots[0].cmdBuffer->prepareDestImage(texture.get());
+            m_slots[0].cmdBuffer->insertBarrier();
+            device->vk.CmdClearColorImage(m_slots[0].cmdBuffer->rawBuffer(), texture->vkImage(), VK_IMAGE_LAYOUT_GENERAL, &clearColor, 1, &range);
+            m_slots[0].cmdBuffer->markDirty(texture.get());
+            device->submitInternal(&*m_slots[0].cmdBuffer);
             device->waitIdle(false);
         }
 
@@ -1319,7 +1338,7 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 
     {
         std::vector<VkDescriptorSetLayoutBinding> layoutBindings;
-        for (uint32_t i = 0; i < m_module->samplers.size(); i++)
+        for (uint32_t i = 0; i < m_module->storages.size(); i++)
         {
             VkDescriptorSetLayoutBinding layoutBinding;
             layoutBinding.binding            = i;
@@ -1367,20 +1386,20 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
     }
 
     {
-        VkDescriptorPoolSize descriptorPoolSizes[] =
-        {
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         uint32_t(GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT * 1u) },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT * m_module->samplers.size()) },
-            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          uint32_t(GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT * m_module->storages.size()) },
-        };
+        std::vector<VkDescriptorPoolSize> descriptorPoolSizes;
+        descriptorPoolSizes.push_back({ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFrameSlots });
+        if (!m_module->samplers.empty())
+            descriptorPoolSizes.push_back({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(kFrameSlots * m_module->samplers.size()) });
+        if (!m_module->storages.empty())
+            descriptorPoolSizes.push_back({ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, uint32_t(kFrameSlots * m_module->storages.size()) });
 
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo;
         descriptorPoolCreateInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         descriptorPoolCreateInfo.pNext         = nullptr;
         descriptorPoolCreateInfo.flags         = 0;
-        descriptorPoolCreateInfo.maxSets       = GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT;
-        descriptorPoolCreateInfo.poolSizeCount = std::size(descriptorPoolSizes);
-        descriptorPoolCreateInfo.pPoolSizes    = descriptorPoolSizes;
+        descriptorPoolCreateInfo.maxSets       = kFrameSlots * GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT;
+        descriptorPoolCreateInfo.poolSizeCount = uint32_t(descriptorPoolSizes.size());
+        descriptorPoolCreateInfo.pPoolSizes    = descriptorPoolSizes.data();
 
         VkResult result = device->vk.CreateDescriptorPool(device->device(), &descriptorPoolCreateInfo, nullptr, &m_descriptorPool);
         if (result != VK_SUCCESS)
@@ -1390,27 +1409,109 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
         }
     }
 
-    for (uint32_t i = 0; i < GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT; i++)
+    for (uint32_t s = 0; s < kFrameSlots; s++)
     {
         VkDescriptorSetAllocateInfo descriptorSetAllocateInfo;
         descriptorSetAllocateInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         descriptorSetAllocateInfo.pNext              = nullptr;
         descriptorSetAllocateInfo.descriptorPool     = m_descriptorPool;
-        descriptorSetAllocateInfo.descriptorSetCount = 1;
-        descriptorSetAllocateInfo.pSetLayouts        = &m_descriptorSetLayouts[i];
+        descriptorSetAllocateInfo.descriptorSetCount = GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT;
+        descriptorSetAllocateInfo.pSetLayouts        = m_descriptorSetLayouts;
 
-        VkResult result = device->vk.AllocateDescriptorSets(device->device(), &descriptorSetAllocateInfo, &m_descriptorSets[i]);
+        VkResult result = device->vk.AllocateDescriptorSets(device->device(), &descriptorSetAllocateInfo, m_slots[s].descriptorSets);
         if (result != VK_SUCCESS)
         {
-            reshade_log.errorf("Failed to allocate descriptor set.");
+            reshade_log.errorf("Failed to allocate descriptor sets.");
             return false;
         }
     }
 
-    // Create Pipelines
+    // Record dynamic (backbuffer) sampler indices and write all static descriptors once.
+    for (uint32_t i = 0; i < m_samplers.size(); i++)
+    {
+        if (!m_samplers[i].texture)
+            m_dynamicSamplerIndices.push_back(i);
+    }
+
+    {
+        std::vector<VkDescriptorBufferInfo> bufferInfos(kFrameSlots);
+        std::vector<VkDescriptorImageInfo> imageInfos;
+        imageInfos.reserve(kFrameSlots * (m_samplers.size() + m_module->storages.size()));
+        std::vector<VkWriteDescriptorSet> writes;
+        writes.reserve(kFrameSlots * (1 + m_samplers.size() + m_module->storages.size()));
+
+        std::vector<gamescope::Rc<CVulkanTexture>> resolvedStorages(m_module->storages.size());
+        for (size_t i = 0; i < m_module->storages.size(); i++)
+            resolvedStorages[i] = findTexture(m_module->storages[i].texture_name);
+
+        for (uint32_t s = 0; s < kFrameSlots; s++)
+        {
+            bufferInfos[s] = {
+                .buffer = m_buffer,
+                .offset = VkDeviceSize(s) * m_uboStride,
+                .range  = m_uboSize,
+            };
+            writes.push_back({
+                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet          = m_slots[s].descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_UBO],
+                .dstBinding      = 0,
+                .descriptorCount = 1,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo     = &bufferInfos[s],
+            });
+
+            for (size_t i = 0; i < m_samplers.size(); i++)
+            {
+                if (!m_samplers[i].texture)
+                    continue;
+
+                bool srgb = m_module->samplers[i].srgb;
+                imageInfos.push_back({
+                    .sampler     = m_samplers[i].sampler,
+                    .imageView   = m_samplers[i].texture->view(srgb),
+                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                });
+                writes.push_back({
+                    .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet          = m_slots[s].descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_SAMPLED_IMAGES],
+                    .dstBinding      = uint32_t(i),
+                    .descriptorCount = 1,
+                    .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    .pImageInfo      = &imageInfos.back(),
+                });
+            }
+
+            for (size_t i = 0; i < m_module->storages.size(); i++)
+            {
+                auto& tex = resolvedStorages[i];
+                imageInfos.push_back({
+                    .imageView   = tex ? tex->srgbView() : VK_NULL_HANDLE,
+                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                });
+                writes.push_back({
+                    .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet          = m_slots[s].descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_STORAGE_IMAGES],
+                    .dstBinding      = uint32_t(i),
+                    .descriptorCount = 1,
+                    .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    .pImageInfo      = &imageInfos.back(),
+                });
+            }
+        }
+
+        if (!writes.empty())
+            device->vk.UpdateDescriptorSets(device->device(), uint32_t(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    // Create Pipelines and pre-resolve render targets
 	for (const auto& pass : technique.passes)
 	{
 		reshade_log.infof("Compiling pass: %s", pass.name.c_str());
+
+        ResolvedPass resolved{};
+        resolved.srgbWriteEnable = pass.srgb_write_enable;
+        resolved.clearRenderTargets = pass.clear_render_targets;
+        resolved.numVertices = pass.num_vertices;
 
         VkShaderModuleCreateInfo shaderModuleInfo =
         {
@@ -1421,6 +1522,11 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 
 		if (!pass.cs_entry_point.empty())
 		{
+            resolved.isCompute = true;
+            resolved.dispatchX = pass.viewport_width  ? pass.viewport_width  : m_key.bufferWidth;
+            resolved.dispatchY = pass.viewport_height ? pass.viewport_height : m_key.bufferHeight;
+            resolved.dispatchZ = pass.viewport_dispatch_z;
+
             VkPipelineShaderStageCreateInfo shaderStageCreateInfoCompute =
             {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1437,7 +1543,7 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 			};
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
-			VkResult result = device->vk.CreateComputePipelines(device->device(), VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+			VkResult result = device->vk.CreateComputePipelines(device->device(), device->pipelineCache(), 1, &pipelineInfo, nullptr, &pipeline);
 			if (result != VK_SUCCESS)
             {
 				reshade_log.errorf("Failed to CreateComputePipelines");
@@ -1445,6 +1551,7 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             }
 
             m_pipelines.push_back(pipeline);
+            m_resolvedPasses.push_back(resolved);
 		}
         else
         {
@@ -1456,8 +1563,12 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             for (int i = 0; i < 8; i++)
             {
                 gamescope::Rc<CVulkanTexture> rt;
+                bool bIsSlotRt = false;
                 if (i == 0 && pass.render_target_names[0].empty())
-                    rt = m_rt;
+                {
+                    rt = m_slots[0].rt;
+                    bIsSlotRt = true;
+                }
                 else if (pass.render_target_names[i].empty())
                     break;
                 else
@@ -1465,6 +1576,10 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 
                 if (rt == nullptr)
                     continue;
+
+                resolved.rts[resolved.rtCount] = bIsSlotRt ? nullptr : rt.get();
+                resolved.isSlotRt[resolved.rtCount] = bIsSlotRt;
+                resolved.rtCount++;
 
                 maxRenderWidth = std::max<uint32_t>(maxRenderWidth, rt->width());
                 maxRenderHeight = std::max<uint32_t>(maxRenderHeight, rt->height());
@@ -1483,6 +1598,9 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
 
                 attachmentBlendStates.push_back(colorBlendAttachment);
             }
+
+            resolved.maxRenderWidth = maxRenderWidth;
+            resolved.maxRenderHeight = maxRenderHeight;
 
             VkPipelineRenderingCreateInfo renderingCreateInfo;
             renderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
@@ -1655,7 +1773,7 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             pipelineCreateInfo.basePipelineIndex   = -1;
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
-			VkResult result = device->vk.CreateGraphicsPipelines(device->device(), VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &pipeline);
+			VkResult result = device->vk.CreateGraphicsPipelines(device->device(), device->pipelineCache(), 1, &pipelineCreateInfo, nullptr, &pipeline);
 			if (result != VK_SUCCESS)
             {
 				reshade_log.errorf("Failed to vkCreateGraphicsPipelines");
@@ -1663,13 +1781,14 @@ bool ReshadeEffectPipeline::init(CVulkanDevice *device, const ReshadeEffectKey &
             }
 
             m_pipelines.push_back(pipeline);
+            m_resolvedPasses.push_back(resolved);
         }
 	}
 
     return true;
 }
 
-void ReshadeEffectPipeline::update()
+void ReshadeEffectPipeline::update(void *mappedBuffer)
 {
     if (g_effectReadyCallback && g_reshadeEffectPath) {
         g_effectReadyCallback(g_reshadeEffectPath);
@@ -1677,215 +1796,187 @@ void ReshadeEffectPipeline::update()
     }
 
     for (auto& uniform : m_uniforms)
-        uniform->update(m_mappedPtr);
+        uniform->update(mappedBuffer);
 }
 
-uint64_t ReshadeEffectPipeline::execute(gamescope::Rc<CVulkanTexture> inImage, gamescope::Rc<CVulkanTexture> *outImage)
+uint64_t ReshadeEffectPipeline::execute(gamescope::Rc<CVulkanTexture> inImage, gamescope::Rc<CVulkanTexture> *outImage, VulkanTimelinePoint_t *pOutSignal)
 {
     CVulkanDevice *device = m_device;
-    this->update();
+    const uint32_t slotIdx = m_frameIdx++ % kFrameSlots;
+    FrameSlot &slot = m_slots[slotIdx];
 
-    // Update descriptor sets.
+    // Wait only if this ring slot is still executing from kFrameSlots frames ago.
+    if (slot.lastSeqNo != 0)
+        device->wait(slot.lastSeqNo, false);
+
+    void *slotUboPtr = static_cast<uint8_t*>(m_mappedPtr) + size_t(slotIdx) * m_uboStride;
+    this->update(slotUboPtr);
+
+    // Only update dynamic backbuffer sampler bindings when inImage changed for this slot.
+    if (!m_dynamicSamplerIndices.empty() && slot.lastInImage != inImage.get())
     {
-        VkDescriptorBufferInfo bufferInfo =
+        std::array<VkDescriptorImageInfo, 16> stackInfos{};
+        std::array<VkWriteDescriptorSet, 16> stackWrites{};
+        std::vector<VkDescriptorImageInfo> heapInfos;
+        std::vector<VkWriteDescriptorSet> heapWrites;
+
+        const size_t nDyn = m_dynamicSamplerIndices.size();
+        VkDescriptorImageInfo *pInfos = stackInfos.data();
+        VkWriteDescriptorSet *pWrites = stackWrites.data();
+        if (nDyn > stackInfos.size())
         {
-            .buffer = m_buffer,
-            .range  = VK_WHOLE_SIZE,
-        };
+            heapInfos.resize(nDyn);
+            heapWrites.resize(nDyn);
+            pInfos = heapInfos.data();
+            pWrites = heapWrites.data();
+        }
 
-        VkWriteDescriptorSet writeDescriptorSet =
+        for (size_t k = 0; k < nDyn; k++)
         {
-            .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet           = m_descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_UBO],
-            .dstBinding       = 0,
-            .descriptorCount  = 1,
-            .descriptorType   = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .pBufferInfo      = &bufferInfo,
-        };
+            const uint32_t i = m_dynamicSamplerIndices[k];
+            const bool srgb = m_module->samplers[i].srgb;
+            pInfos[k] = {
+                .sampler     = m_samplers[i].sampler,
+                .imageView   = inImage->view(srgb),
+                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            pWrites[k] = {
+                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet          = slot.descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_SAMPLED_IMAGES],
+                .dstBinding      = i,
+                .descriptorCount = 1,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo      = &pInfos[k],
+            };
+        }
 
-        device->vk.UpdateDescriptorSets(device->device(), 1, &writeDescriptorSet, 0, nullptr);
-    }
-
-    //device->vk.UpdateDescriptorSets(cmd, )
-    for (size_t i = 0; i < m_samplers.size(); i++)
-    {
-        bool srgb = m_module->samplers[i].srgb;
-
-        VkDescriptorImageInfo imageInfo =
-        {
-            .sampler     = m_samplers[i].sampler,
-            .imageView   = m_samplers[i].texture ? m_samplers[i].texture->view(srgb) : inImage->view(srgb),
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-        };
-
-        VkWriteDescriptorSet writeDescriptorSet =
-        {
-            .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet           = m_descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_SAMPLED_IMAGES],
-            .dstBinding       = uint32_t(i),
-            .descriptorCount  = 1,
-            .descriptorType   = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo       = &imageInfo,
-        };
-
-        device->vk.UpdateDescriptorSets(device->device(), 1, &writeDescriptorSet, 0, nullptr);
-    }
-
-    for (size_t i = 0; i < m_module->storages.size(); i++)
-    {
-        // TODO: Cache
-        auto tex = findTexture(m_module->storages[i].texture_name);
-
-        VkDescriptorImageInfo imageInfo =
-        {
-            .imageView   = tex ? tex->srgbView() : VK_NULL_HANDLE,
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-        };
-
-        VkWriteDescriptorSet writeDescriptorSet =
-        {
-            .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet           = m_descriptorSets[GAMESCOPE_RESHADE_DESCRIPTOR_SET_STORAGE_IMAGES],
-            .dstBinding       = uint32_t(i),
-            .descriptorCount  = 1,
-            .descriptorType   = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            .pImageInfo       = &imageInfo,
-        };
-
-        device->vk.UpdateDescriptorSets(device->device(), 1, &writeDescriptorSet, 0, nullptr);
+        device->vk.UpdateDescriptorSets(device->device(), uint32_t(nDyn), pWrites, 0, nullptr);
+        slot.lastInImage = inImage.get();
     }
 
     // Draw and compute time!
-    m_cmdBuffer->reset();
-    m_cmdBuffer->begin();
+    slot.cmdBuffer->reset();
+    slot.cmdBuffer->begin();
 
-    VkCommandBuffer cmd = m_cmdBuffer->rawBuffer();
-    device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, std::size(m_descriptorSets), m_descriptorSets, 0, nullptr);
-    device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, std::size(m_descriptorSets), m_descriptorSets, 0, nullptr);
+    VkCommandBuffer cmd = slot.cmdBuffer->rawBuffer();
+    device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT, slot.descriptorSets, 0, nullptr);
+    device->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, GAMESCOPE_RESHADE_DESCRIPTOR_SET_COUNT, slot.descriptorSets, 0, nullptr);
 
+    // Prepare all textures and run a single initial layout/import barrier before passes.
     for (size_t i = 0; i < m_textures.size(); i++)
     {
         auto& tex = m_textures[i];
         auto& texInfo = m_module->textures[i];
 
-        if (tex && (texInfo.storage_access || texInfo.render_target))
-            m_cmdBuffer->discardImage(tex.get());
+        if (tex)
+        {
+            if (texInfo.storage_access || texInfo.render_target)
+                slot.cmdBuffer->prepareDestImage(tex.get());
+            else
+                slot.cmdBuffer->prepareSrcImage(tex.get());
+        }
     }
-
-    if (m_rt)
-        m_cmdBuffer->discardImage(m_rt.get());
+    slot.cmdBuffer->prepareSrcImage(inImage.get());
+    if (slot.rt)
+        slot.cmdBuffer->prepareDestImage(slot.rt.get());
+    slot.cmdBuffer->insertBarrier();
 
     gamescope::Rc<CVulkanTexture> lastRT;
 
-    auto& technique = m_module->techniques[m_key.techniqueIdx];
-    uint32_t passIdx = 0;
-    for (auto& pass : technique.passes)
+    const size_t passCount = m_resolvedPasses.size();
+    for (size_t passIdx = 0; passIdx < passCount; passIdx++)
     {
-        for (size_t i = 0; i < m_textures.size(); i++)
-        {
-            auto& tex = m_textures[i];
-            auto& texInfo = m_module->textures[i];
+        const ResolvedPass &pass = m_resolvedPasses[passIdx];
 
-            if (tex && texInfo.storage_access)
-                m_cmdBuffer->prepareDestImage(tex.get());
-            else
-                m_cmdBuffer->prepareSrcImage(tex != nullptr ? tex.get() : inImage.get());
-        }
-
-        m_cmdBuffer->insertBarrier();
-
-        std::array<gamescope::Rc<CVulkanTexture>, 8> rts{};
-
-        if (!pass.cs_entry_point.empty())
+        if (pass.isCompute)
         {
             device->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelines[passIdx]);
-
-            device->vk.CmdDispatch(cmd,
-                pass.viewport_width  ? pass.viewport_width  : m_key.bufferWidth,
-                pass.viewport_height ? pass.viewport_height : m_key.bufferHeight,
-                pass.viewport_dispatch_z);
+            device->vk.CmdDispatch(cmd, pass.dispatchX, pass.dispatchY, pass.dispatchZ);
         }
         else
         {
-            for (int i = 0; i < 8; i++)
-            {
-                if (i == 0 && pass.render_target_names[0].empty())
-                    rts[i] = m_rt;
-                else if (pass.render_target_names[i].empty())
-                    break;
-                else
-                    rts[i] = findTexture(pass.render_target_names[i]);
-            }
-
-            for (int i = 0; i < 8; i++)
-            {
-                if (rts[i])
-                    m_cmdBuffer->prepareDestImage(rts[i].get());
-            }
-
             device->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelines[passIdx]);
 
-            std::vector<VkRenderingAttachmentInfo> colorAttachmentInfos;
-            uint32_t maxRenderWidth = 0;
-            uint32_t maxRenderHeight = 0;
-            for (int i = 0; i < 8; i++)
+            std::array<VkRenderingAttachmentInfo, 8> colorAttachmentInfos{};
+            for (uint32_t i = 0; i < pass.rtCount; i++)
             {
-                if (rts[i])
-                {
-                    maxRenderWidth = std::max<uint32_t>(maxRenderWidth, rts[i]->width());
-                    maxRenderHeight = std::max<uint32_t>(maxRenderHeight, rts[i]->height());
-
-                    const VkRenderingAttachmentInfo colorAttachmentInfo
-                    {
-                        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                        .imageView   = rts[i]->view(pass.srgb_write_enable),
-                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                        .loadOp      = pass.clear_render_targets ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-                    };
-                    colorAttachmentInfos.push_back(colorAttachmentInfo);
-                }
+                CVulkanTexture *rt = pass.isSlotRt[i] ? slot.rt.get() : pass.rts[i];
+                colorAttachmentInfos[i] = {
+                    .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView   = rt->view(pass.srgbWriteEnable),
+                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .loadOp      = pass.clearRenderTargets ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                    .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+                };
             }
 
             const VkRenderingInfo renderInfo
             {
                 .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                .renderArea           = { { 0, 0, }, { maxRenderWidth, maxRenderHeight }},
+                .renderArea           = { { 0, 0 }, { pass.maxRenderWidth, pass.maxRenderHeight } },
                 .layerCount           = 1,
-                .colorAttachmentCount = uint32_t(colorAttachmentInfos.size()),
+                .colorAttachmentCount = pass.rtCount,
                 .pColorAttachments    = colorAttachmentInfos.data(),
             };
 
             device->vk.CmdBeginRendering(cmd, &renderInfo);
-
-            device->vk.CmdDraw(cmd, pass.num_vertices, 1, 0, 0);
-
+            device->vk.CmdDraw(cmd, pass.numVertices, 1, 0, 0);
             device->vk.CmdEndRendering(cmd);
+
+            if (pass.rtCount > 0)
+            {
+                CVulkanTexture *rt0 = pass.isSlotRt[0] ? slot.rt.get() : pass.rts[0];
+                lastRT = rt0;
+            }
         }
 
-        for (int i = 0; i < 8; i++)
+        // Single narrowed memory barrier between passes (or for downstream compute sampling).
+        const VkPipelineStageFlags srcStage = pass.isCompute
+            ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const VkAccessFlags srcAccess = pass.isCompute
+            ? VK_ACCESS_SHADER_WRITE_BIT
+            : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkPipelineStageFlags dstStage;
+        VkAccessFlags dstAccess;
+        if (passIdx + 1 < passCount)
         {
-            if (rts[i])
-                m_cmdBuffer->markDirty(rts[i].get());
+            const bool nextIsCompute = m_resolvedPasses[passIdx + 1].isCompute;
+            dstStage = nextIsCompute
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            dstAccess = nextIsCompute
+                ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+                : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        else
+        {
+            dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            dstAccess = VK_ACCESS_SHADER_READ_BIT;
         }
 
-        // Insert a stupidly huge fat barrier.
-        VkMemoryBarrier memBarrier = {};
-        memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        memBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        memBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        device->vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memBarrier, 0, NULL, 0, NULL);
-
-        if (rts[0])
-            lastRT = rts[0];
-
-        passIdx++;
+        VkMemoryBarrier memBarrier = {
+            .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = srcAccess,
+            .dstAccessMask = dstAccess,
+        };
+        device->vk.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 1, &memBarrier, 0, nullptr, 0, nullptr);
     }
 
     if (lastRT)
         *outImage = lastRT;
 
-    return device->submitInternal(&*m_cmdBuffer);
+    if (m_timelineSemaphore && pOutSignal)
+    {
+        const uint64_t ulPoint = ++m_timelinePoint;
+        slot.cmdBuffer->AddSignal(m_timelineSemaphore, ulPoint);
+        pOutSignal->pTimelineSemaphore = m_timelineSemaphore;
+        pOutSignal->ulPoint = ulPoint;
+    }
+
+    slot.lastSeqNo = device->submitInternal(&*slot.cmdBuffer);
+    return slot.lastSeqNo;
 }
 
 gamescope::Rc<CVulkanTexture> ReshadeEffectPipeline::findTexture(std::string_view name)

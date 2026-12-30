@@ -952,6 +952,16 @@ bool CVulkanDevice::createPools()
 		return false;
 	}
 
+	VkPipelineCacheCreateInfo pipelineCacheCreateInfo = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+	};
+	res = vk.CreatePipelineCache(device(), &pipelineCacheCreateInfo, nullptr, &m_pipelineCache);
+	if ( res != VK_SUCCESS )
+	{
+		vk_errorf( res, "vkCreatePipelineCache failed" );
+		m_pipelineCache = VK_NULL_HANDLE;
+	}
+
 	return true;
 }
 
@@ -1096,8 +1106,9 @@ bool CVulkanDevice::createScratchResources()
 
 VkSampler CVulkanDevice::sampler( SamplerState key )
 {
-	if ( m_samplerCache.count(key) != 0 )
-		return m_samplerCache[key];
+	const uint32_t uIdx = (key.bNearest ? 1u : 0u) | (key.bUnnormalized ? 2u : 0u);
+	if ( m_samplerCache[uIdx] != VK_NULL_HANDLE )
+		return m_samplerCache[uIdx];
 
 	VkSampler ret = VK_NULL_HANDLE;
 
@@ -1114,9 +1125,60 @@ VkSampler CVulkanDevice::sampler( SamplerState key )
 
 	vk.CreateSampler( device(), &samplerCreateInfo, nullptr, &ret );
 
-	m_samplerCache[key] = ret;
+	m_samplerCache[uIdx] = ret;
 
 	return ret;
+}
+
+static PipelineInfo_t canonicalizePipelineKey(PipelineInfo_t key)
+{
+	switch (key.shaderType)
+	{
+		case SHADER_TYPE_BLIT:
+		case SHADER_TYPE_RCAS:
+			key.blurLayerCount = 0;
+			break;
+		case SHADER_TYPE_BLUR:
+		case SHADER_TYPE_BLUR_COND:
+			break;
+		case SHADER_TYPE_BLUR_FIRST_PASS:
+			key.blurLayerCount = 0;
+			key.compositeDebug = 0;
+			key.outputEOTF = 0;
+			key.itmEnable = false;
+			break;
+		case SHADER_TYPE_EASU:
+			key.layerCount = 1;
+			key.ycbcrMask = 0;
+			key.blurLayerCount = 0;
+			key.compositeDebug = 0;
+			key.colorspaceMask &= (1u << GamescopeAppTextureColorspace_Bits) - 1u;
+			key.outputEOTF = 0;
+			key.itmEnable = false;
+			break;
+		case SHADER_TYPE_NIS:
+		case SHADER_TYPE_NIS_HDR_LINEAR:
+		case SHADER_TYPE_SGSR:
+			key.layerCount = 1;
+			key.ycbcrMask = 0;
+			key.blurLayerCount = 0;
+			key.compositeDebug = 0;
+			key.colorspaceMask = 0;
+			key.outputEOTF = 0;
+			key.itmEnable = false;
+			break;
+		case SHADER_TYPE_RGB_TO_NV12:
+			key.layerCount = 1;
+			key.ycbcrMask = 0;
+			key.blurLayerCount = 0;
+			key.compositeDebug = 0;
+			key.colorspaceMask &= (1u << GamescopeAppTextureColorspace_Bits) - 1u;
+			key.itmEnable = false;
+			break;
+		default:
+			break;
+	}
+	return key;
 }
 
 VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable)
@@ -1200,7 +1262,7 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
 
 	VkPipeline result;
 
-	VkResult res = vk.CreateComputePipelines(device(), VK_NULL_HANDLE, 1, &computePipelineCreateInfo, nullptr, &result);
+	VkResult res = vk.CreateComputePipelines(device(), m_pipelineCache, 1, &computePipelineCreateInfo, nullptr, &result);
 	if (res != VK_SUCCESS) {
 		vk_errorf( res, "vkCreateComputePipelines failed" );
 		return VK_NULL_HANDLE;
@@ -1213,36 +1275,70 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
 {
 	pthread_setname_np( pthread_self(), "gamescope-shdr" );
 
-	std::array<PipelineInfo_t, SHADER_TYPE_COUNT> pipelineInfos;
+	std::array<PipelineInfo_t, SHADER_TYPE_COUNT> pipelineInfos{};
 #define SHADER(type, layer_count, max_ycbcr, blur_layers) pipelineInfos[SHADER_TYPE_##type] = {SHADER_TYPE_##type, layer_count, max_ycbcr, blur_layers}
-	SHADER(BLIT, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 1);
+	SHADER(BLIT, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 0);
 	SHADER(BLUR, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, k_nMaxBlurLayers);
 	SHADER(BLUR_COND, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, k_nMaxBlurLayers);
-	SHADER(BLUR_FIRST_PASS, 1, 2, 1);
-	SHADER(RCAS, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 1);
-	SHADER(EASU, 1, 1, 1);
-	SHADER(NIS, 1, 1, 1);
-	SHADER(NIS_HDR_LINEAR, 1, 1, 1);
-	SHADER(RGB_TO_NV12, 1, 1, 1);
-	SHADER(SGSR, 1, 1, 1);
+	SHADER(BLUR_FIRST_PASS, k_nMaxBlurLayers, 2, 0);
+	SHADER(RCAS, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 0);
+	SHADER(EASU, 1, 1, 0);
+	SHADER(NIS, 1, 1, 0);
+	SHADER(NIS_HDR_LINEAR, 1, 1, 0);
+	SHADER(RGB_TO_NV12, 1, 1, 0);
+	SHADER(SGSR, 1, 1, 0);
 #undef SHADER
+
+	pipelineInfos[SHADER_TYPE_RGB_TO_NV12].colorspaceMask = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+	pipelineInfos[SHADER_TYPE_RGB_TO_NV12].outputEOTF = EOTF_Count;
 
 	for (auto& info : pipelineInfos) {
 		for (uint32_t layerCount = 1; layerCount <= info.layerCount; layerCount++) {
 			for (uint32_t ycbcrMask = 0; ycbcrMask < info.ycbcrMask; ycbcrMask++) {
-				for (uint32_t blur_layers = 1; blur_layers <= info.blurLayerCount; blur_layers++) {
-					if (ycbcrMask >= (1u << (layerCount + 1)))
-						continue;
-					if (blur_layers > layerCount)
-						continue;
+				if (ycbcrMask >= (1u << layerCount))
+					continue;
 
-					VkPipeline newPipeline = compilePipeline(layerCount, ycbcrMask, info.shaderType, blur_layers, info.compositeDebug, info.colorspaceMask, info.outputEOTF, info.itmEnable);
+				const uint32_t minBlur = info.blurLayerCount ? 1u : 0u;
+				const uint32_t maxBlur = info.blurLayerCount ? std::min(layerCount, info.blurLayerCount) : 0u;
+				for (uint32_t blur_layers = minBlur; blur_layers <= maxBlur; blur_layers++) {
+					if (st.stop_requested())
+						return;
+
+					PipelineInfo_t key = canonicalizePipelineKey({
+						info.shaderType,
+						layerCount,
+						ycbcrMask,
+						blur_layers,
+						info.compositeDebug,
+						info.colorspaceMask,
+						info.outputEOTF,
+						info.itmEnable,
+					});
+
 					{
 						std::lock_guard<std::mutex> lock(m_pipelineMutex);
-						PipelineInfo_t key = {info.shaderType, layerCount, ycbcrMask, blur_layers, info.compositeDebug};
-						if (st.stop_requested()) return;
+						if (m_pipelineMap.find(key) != m_pipelineMap.end())
+							continue;
+					}
+
+					VkPipeline newPipeline = compilePipeline(
+						key.layerCount,
+						key.ycbcrMask,
+						key.shaderType,
+						key.blurLayerCount,
+						key.compositeDebug,
+						key.colorspaceMask,
+						key.outputEOTF,
+						key.itmEnable);
+					{
+						std::lock_guard<std::mutex> lock(m_pipelineMutex);
+						if (st.stop_requested()) {
+							if (newPipeline != VK_NULL_HANDLE)
+								vk.DestroyPipeline(device(), newPipeline, nullptr);
+							return;
+						}
 						auto result = m_pipelineMap.emplace(std::make_pair(key, newPipeline));
-						if (!result.second)
+						if (!result.second && newPipeline != VK_NULL_HANDLE)
 							vk.DestroyPipeline(device(), newPipeline, nullptr);
 					}
 				}
@@ -1259,12 +1355,13 @@ VkPipeline CVulkanDevice::pipeline(ShaderType type, uint32_t layerCount, uint32_
 	if ( g_bSteamIsActiveWindow )
 		effective_debug &= ~(CompositeDebugFlag::Heatmap | CompositeDebugFlag::Heatmap_MSWCG | CompositeDebugFlag::Heatmap_Hard);
 
+	PipelineInfo_t key = canonicalizePipelineKey({type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable});
+
 	std::lock_guard<std::mutex> lock(m_pipelineMutex);
-	PipelineInfo_t key = {type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable};
 	auto search = m_pipelineMap.find(key);
 	if (search == m_pipelineMap.end())
 	{
-		VkPipeline result = compilePipeline(layerCount, ycbcrMask, type, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable);
+		VkPipeline result = compilePipeline(key.layerCount, key.ycbcrMask, key.shaderType, key.blurLayerCount, key.compositeDebug, key.colorspaceMask, key.outputEOTF, key.itmEnable);
 		m_pipelineMap[key] = result;
 		return result;
 	}
@@ -1395,13 +1492,20 @@ VkDescriptorSet CVulkanDevice::descriptorSet( CVulkanCmdBuffer *pCmdBuffer )
 	// Not wait(), its ring reset would clobber constants this recording already uploaded.
 	if ( const uint64_t ulSeqNo = m_descriptorSetSeqNos[ uIndex ] )
 	{
-		VkSemaphoreWaitInfo waitInfo = {
-			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-			.semaphoreCount = 1,
-			.pSemaphores = &m_scratchTimelineSemaphore,
-			.pValues = &ulSeqNo,
-		};
-		vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+		if ( ulSeqNo > m_completedSeqNo.load( std::memory_order_relaxed ) )
+		{
+			if ( ulSeqNo > completedSeqNo() )
+			{
+				VkSemaphoreWaitInfo waitInfo = {
+					.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+					.semaphoreCount = 1,
+					.pSemaphores = &m_scratchTimelineSemaphore,
+					.pValues = &ulSeqNo,
+				};
+				vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+				updateCompletedSeqNo( ulSeqNo );
+			}
+		}
 	}
 
 	pCmdBuffer->AddDescriptorSet( uIndex );
@@ -1419,13 +1523,13 @@ uint64_t CVulkanDevice::completedSeqNo()
 {
 	uint64_t ulSeqNo = 0;
 	vk_check( vk.GetSemaphoreCounterValue( device(), m_scratchTimelineSemaphore, &ulSeqNo ) );
+	updateCompletedSeqNo( ulSeqNo );
 	return ulSeqNo;
 }
 
 void CVulkanDevice::garbageCollect( void )
 {
-	uint64_t currentSeqNo;
-	vk_check( vk.GetSemaphoreCounterValue(device(), m_scratchTimelineSemaphore, &currentSeqNo) );
+	const uint64_t currentSeqNo = completedSeqNo();
 
 	// wait() only resets the ring on a latest-wait, which stale waits never are.
 	if ( currentSeqNo == m_submissionSeqNo )
@@ -1568,14 +1672,18 @@ void CVulkanDevice::wait(uint64_t sequence, bool reset)
 	if (m_submissionSeqNo == sequence)
 		m_uploadBufferOffset = 0;
 
-	VkSemaphoreWaitInfo waitInfo = {
-		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-		.semaphoreCount = 1,
-		.pSemaphores = &m_scratchTimelineSemaphore,
-		.pValues = &sequence,
-	} ;
+	if (sequence > m_completedSeqNo.load(std::memory_order_relaxed))
+	{
+		VkSemaphoreWaitInfo waitInfo = {
+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+			.semaphoreCount = 1,
+			.pSemaphores = &m_scratchTimelineSemaphore,
+			.pValues = &sequence,
+		};
 
-	vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+		vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+		updateCompletedSeqNo( sequence );
+	}
 
 	if (reset)
 		resetCmdBuffers(sequence);
@@ -1927,6 +2035,113 @@ void CVulkanCmdBuffer::copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, u
 	m_textureRefs.emplace_back(std::move(dst));
 }
 
+void CVulkanCmdBuffer::copyBufferToLutImages(VkBuffer buffer, VkDeviceSize offset1d, gamescope::Rc<CVulkanTexture> lut1d, VkDeviceSize offset3d, gamescope::Rc<CVulkanTexture> lut3d)
+{
+	VkImageSubresourceRange subResRange = {
+		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+		.levelCount = 1,
+		.layerCount = 1,
+	};
+
+	// Wait for any prior compute reads of these LUTs before overwriting them.
+	std::array<VkImageMemoryBarrier, 2> preBarriers = {{
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0u,
+			.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = lut1d->vkImage(),
+			.subresourceRange = subResRange,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0u,
+			.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = lut3d->vkImage(),
+			.subresourceRange = subResRange,
+		},
+	}};
+
+	m_device->vk.CmdPipelineBarrier(
+		m_cmdBuffer,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr,
+		uint32_t(preBarriers.size()), preBarriers.data());
+
+	VkBufferImageCopy region1d = {
+		.bufferOffset = offset1d,
+		.bufferRowLength = 0,
+		.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.layerCount = 1,
+		},
+		.imageExtent = {
+			.width = lut1d->width(),
+			.height = lut1d->height(),
+			.depth = lut1d->depth(),
+		},
+	};
+	VkBufferImageCopy region3d = {
+		.bufferOffset = offset3d,
+		.bufferRowLength = 0,
+		.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.layerCount = 1,
+		},
+		.imageExtent = {
+			.width = lut3d->width(),
+			.height = lut3d->height(),
+			.depth = lut3d->depth(),
+		},
+	};
+
+	m_device->vk.CmdCopyBufferToImage(m_cmdBuffer, buffer, lut1d->vkImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region1d);
+	m_device->vk.CmdCopyBufferToImage(m_cmdBuffer, buffer, lut3d->vkImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region3d);
+
+	std::array<VkImageMemoryBarrier, 2> postBarriers = {{
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = lut1d->vkImage(),
+			.subresourceRange = subResRange,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = lut3d->vkImage(),
+			.subresourceRange = subResRange,
+		},
+	}};
+
+	m_device->vk.CmdPipelineBarrier(
+		m_cmdBuffer,
+		VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		0, 0, nullptr, 0, nullptr,
+		uint32_t(postBarriers.size()), postBarriers.data());
+
+	m_textureRefs.emplace_back(std::move(lut1d));
+	m_textureRefs.emplace_back(std::move(lut3d));
+}
+
 void CVulkanCmdBuffer::clearImage(gamescope::Rc<CVulkanTexture> dst, const VkClearColorValue &color)
 {
 	prepareDestImage(dst.get());
@@ -1947,6 +2162,7 @@ void CVulkanCmdBuffer::clearImage(gamescope::Rc<CVulkanTexture> dst, const VkCle
 void CVulkanCmdBuffer::prepareSrcImage(CVulkanTexture *image)
 {
 	auto result = m_textureState.emplace(image, TextureState());
+	result.first->second.usedAsSrc = true;
 	// no need to reimport if the image didn't change
 	if (!result.second)
 		return;
@@ -1959,6 +2175,7 @@ void CVulkanCmdBuffer::prepareSrcImage(CVulkanTexture *image)
 void CVulkanCmdBuffer::prepareDestImage(CVulkanTexture *image)
 {
 	auto result = m_textureState.emplace(image, TextureState());
+	result.first->second.usedAsDst = true;
 	// no need to discard if the image is already image/in the correct layout
 	if (!result.second)
 		return;
@@ -1985,9 +2202,17 @@ void CVulkanCmdBuffer::markDirty(CVulkanTexture *image)
 
 void CVulkanCmdBuffer::insertBarrier(bool flush)
 {
-	std::vector<VkImageMemoryBarrier> barriers;
+	std::array<VkImageMemoryBarrier, 32> stackBarriers;
+	std::vector<VkImageMemoryBarrier> heapBarriers;
+	uint32_t barrierCount = 0;
 
 	uint32_t externalQueue = m_device->supportsModifiers() ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL_KHR;
+	const bool bGeneralQueue = (m_queueFamily == m_device->generalQueueFamily());
+
+	const VkAccessFlags write_bits = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		(bGeneralQueue ? VkAccessFlags(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) : VkAccessFlags(0));
+	const VkAccessFlags read_bits = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+		(bGeneralQueue ? VkAccessFlags(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT) : VkAccessFlags(0));
 
 	VkImageSubresourceRange subResRange =
 	{
@@ -1995,6 +2220,8 @@ void CVulkanCmdBuffer::insertBarrier(bool flush)
 		.levelCount = 1,
 		.layerCount = 1
 	};
+
+	bool anyDirty = false;
 
 	for (auto& pair : m_textureState)
 	{
@@ -2008,17 +2235,28 @@ void CVulkanCmdBuffer::insertBarrier(bool flush)
 		if (!state.discarded && !state.dirty && !state.needsImport && !isExport && !isPresent)
 			continue;
 
-		const VkAccessFlags write_bits = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-		const VkAccessFlags read_bits = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-
 		if (image->queueFamily == VK_QUEUE_FAMILY_IGNORED)
 			image->queueFamily = m_queueFamily;
+
+		if (state.dirty)
+			anyDirty = true;
+
+		VkAccessFlags dstAccess = 0u;
+		if (!flush)
+		{
+			if (state.usedAsSrc)
+				dstAccess |= read_bits;
+			if (state.usedAsDst)
+				dstAccess |= write_bits;
+			if (dstAccess == 0u)
+				dstAccess = write_bits;
+		}
 
 		VkImageMemoryBarrier memoryBarrier =
 		{
 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 			.srcAccessMask = state.dirty ? write_bits : 0u,
-			.dstAccessMask = flush ? 0u : read_bits | write_bits,
+			.dstAccessMask = dstAccess,
 			.oldLayout = state.discarded ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = isPresent ? GetBackend()->GetPresentLayout() : VK_IMAGE_LAYOUT_GENERAL,
 			.srcQueueFamilyIndex = isExport ? image->queueFamily : state.needsImport ? externalQueue : image->queueFamily,
@@ -2027,16 +2265,41 @@ void CVulkanCmdBuffer::insertBarrier(bool flush)
 			.subresourceRange = subResRange
 		};
 
-		barriers.push_back(memoryBarrier);
+		if (barrierCount < stackBarriers.size() && heapBarriers.empty())
+		{
+			stackBarriers[barrierCount++] = memoryBarrier;
+		}
+		else
+		{
+			if (heapBarriers.empty())
+				heapBarriers.assign(stackBarriers.begin(), stackBarriers.begin() + barrierCount);
+			heapBarriers.push_back(memoryBarrier);
+			barrierCount++;
+		}
 
 		state.discarded = false;
 		state.dirty = false;
 		state.needsImport = false;
+		state.usedAsSrc = false;
+		state.usedAsDst = false;
 	}
 
-	// TODO replace VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-	m_device->vk.CmdPipelineBarrier(m_cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-									0, 0, nullptr, 0, nullptr, barriers.size(), barriers.data());
+	if (barrierCount == 0)
+		return;
+
+	const VkPipelineStageFlags srcStage = anyDirty
+		? VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+			(bGeneralQueue ? VkPipelineStageFlags(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) : VkPipelineStageFlags(0)))
+		: VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+
+	const VkPipelineStageFlags dstStage = flush
+		? VkPipelineStageFlags(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+		: VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+			(bGeneralQueue ? VkPipelineStageFlags(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) : VkPipelineStageFlags(0)));
+
+	const VkImageMemoryBarrier *pBarriers = heapBarriers.empty() ? stackBarriers.data() : heapBarriers.data();
+	m_device->vk.CmdPipelineBarrier(m_cmdBuffer, srcStage, dstStage,
+									0, 0, nullptr, 0, nullptr, barrierCount, pBarriers);
 }
 
 CVulkanDevice g_device;
@@ -3243,10 +3506,8 @@ void vulkan_update_luts(const gamescope::Rc<CVulkanTexture>& lut1d, const gamesc
 	memcpy(lut3d_dst, lut3d_data, lut3d_size);
 
 	auto cmdBuffer = g_device.commandBuffer();
-	cmdBuffer->copyBufferToImage(g_device.uploadBuffer(), base_offset, 0, lut1d);
-	cmdBuffer->copyBufferToImage(g_device.uploadBuffer(), base_offset + lut1d_size, 0, lut3d);
+	cmdBuffer->copyBufferToLutImages(g_device.uploadBuffer(), base_offset, lut1d, base_offset + lut1d_size, lut3d);
 	g_device.submit(std::move(cmdBuffer));
-	g_device.waitIdle(); // TODO: Sync this better
 }
 
 gamescope::Rc<CVulkanTexture> vulkan_get_hacky_blank_texture()
@@ -4606,6 +4867,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		outputTF = EOTF_Count; //Disable blending stuff.
 
 	g_pLastReshadeEffect = nullptr;
+	VulkanTimelinePoint_t reshadeSignal{};
 	if (!g_reshade_effect.empty())
 	{
 		if (frameInfo->layers.get( 0 ).tex)
@@ -4625,8 +4887,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 			if (pipeline != nullptr)
 			{
-				uint64_t seq = pipeline->execute(frameInfo->layers.get( 0 ).tex, std::addressof( frameInfo->layers.get( 0 ).tex ));
-				g_device.wait(seq);
+				pipeline->execute(frameInfo->layers.get( 0 ).tex, std::addressof( frameInfo->layers.get( 0 ).tex ), &reshadeSignal);
 			}
 		}
 	}
@@ -4654,6 +4915,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	// The pre-emptive upscale is the only caller that brings its own command buffer.
 	const bool bPreemptiveUpscale = pOutputOverride != nullptr && pInCommandBuffer != nullptr;
 	auto cmdBuffer = pInCommandBuffer ? std::move( pInCommandBuffer ) : g_device.commandBuffer();
+
+	if ( reshadeSignal.pTimelineSemaphore )
+		cmdBuffer->AddDependency( std::move( reshadeSignal.pTimelineSemaphore ), reshadeSignal.ulPoint );
 
 	// Subsurfaces and popups are fenced by the client's acquire point. Wait on it on
 	// the GPU rather than on this thread to avoid stalling the compositor.
