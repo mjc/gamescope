@@ -153,14 +153,8 @@ namespace gamescope
         return nRet == 0;
     }
 
-    //
-    // Fence flags tl;dr
-    // 0                                      -> Wait for signal on a materialized fence, -ENOENT if not materialized
-    // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE  -> Wait only for materialization
-    // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT -> Wait for materialization + signal
-    //
     template <TimelinePointType Type>
-    std::pair<int32_t, bool> CTimelinePoint<Type>::CreateEventFd()
+    int32_t CTimelinePoint<Type>::QuerySignalled() const
     {
         assert( Type == TimelinePointType::Acquire );
 
@@ -170,41 +164,66 @@ namespace gamescope
         if ( nRet != 0 )
         {
             s_TimelineLog.errorf_errno( "drmSyncobjQuery failed (%d)", nRet );
+            return -1;
+        }
+
+        return ulSignalledPoint >= m_ulPoint ? 1 : 0;
+    }
+
+    template <TimelinePointType Type>
+    bool CTimelinePoint<Type>::BindEventFd( int32_t nEventFd ) const
+    {
+        assert( Type == TimelinePointType::Acquire );
+
+        drm_syncobj_eventfd syncobjEventFd =
+        {
+            .handle = m_pTimeline->GetSyncobjHandle(),
+            // Only valid flags are: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
+            // -> Wait for fence materialization rather than signal.
+            .flags  = 0u,
+            .point  = m_ulPoint,
+            .fd     = nEventFd,
+        };
+
+        if ( drmIoctl( m_pTimeline->GetDrmRenderFD(), DRM_IOCTL_SYNCOBJ_EVENTFD, &syncobjEventFd ) != 0 )
+        {
+            s_TimelineLog.errorf_errno( "DRM_IOCTL_SYNCOBJ_EVENTFD failed" );
+            return false;
+        }
+
+        return true;
+    }
+
+    //
+    // Fence flags tl;dr
+    // 0                                      -> Wait for signal on a materialized fence, -ENOENT if not materialized
+    // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE  -> Wait only for materialization
+    // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT -> Wait for materialization + signal
+    //
+    template <TimelinePointType Type>
+    std::pair<int32_t, bool> CTimelinePoint<Type>::CreateEventFd()
+    {
+        int32_t nSignalled = QuerySignalled();
+        if ( nSignalled < 0 )
+            return k_InvalidEvent;
+
+        if ( nSignalled > 0 )
+            return k_AlreadySignalledEvent;
+
+        const int32_t nExplicitSyncEventFd = eventfd( 0, EFD_CLOEXEC );
+        if ( nExplicitSyncEventFd < 0 )
+        {
+            s_TimelineLog.errorf_errno( "Failed to create eventfd (%d)", nExplicitSyncEventFd );
             return k_InvalidEvent;
         }
 
-        if ( ulSignalledPoint >= m_ulPoint )
+        if ( !BindEventFd( nExplicitSyncEventFd ) )
         {
-            return k_AlreadySignalledEvent;
+            close( nExplicitSyncEventFd );
+            return k_InvalidEvent;
         }
-        else
-        {
-            const int32_t nExplicitSyncEventFd = eventfd( 0, EFD_CLOEXEC );
-            if ( nExplicitSyncEventFd < 0 )
-            {
-                s_TimelineLog.errorf_errno( "Failed to create eventfd (%d)", nExplicitSyncEventFd );
-                return k_InvalidEvent;
-            }
 
-            drm_syncobj_eventfd syncobjEventFd =
-            {
-                .handle = m_pTimeline->GetSyncobjHandle(),
-                // Only valid flags are: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
-                // -> Wait for fence materialization rather than signal.
-                .flags  = 0u,
-                .point  = m_ulPoint,
-                .fd     = nExplicitSyncEventFd,
-            };
-
-            if ( drmIoctl( m_pTimeline->GetDrmRenderFD(), DRM_IOCTL_SYNCOBJ_EVENTFD, &syncobjEventFd ) != 0 )
-            {
-                s_TimelineLog.errorf_errno( "DRM_IOCTL_SYNCOBJ_EVENTFD failed" );
-                close( nExplicitSyncEventFd );
-                return k_InvalidEvent;
-            }
-
-            return { nExplicitSyncEventFd, false };
-        }
+        return { nExplicitSyncEventFd, false };
     }
 
     template class CTimelinePoint<TimelinePointType::Acquire>;

@@ -5523,6 +5523,46 @@ steamcompmgr_xdg_get_possible_focus_windows()
 	return windows;
 }
 
+static bool HasAnyHDRPossibleFocusWindow()
+{
+	const bool bSteamControlled =
+		gamescope::cv_backend_virtual_connector_strategy == gamescope::VirtualConnectorStrategies::SteamControlled;
+
+	gamescope_xwayland_server_t *server = NULL;
+	for ( size_t i = 0; ( server = wlserver_get_xwayland_server( i ) ); i++ )
+	{
+		for ( steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next )
+		{
+			if ( w->isSysTrayIcon || w->isOverlay || w->isExternalOverlay )
+				continue;
+			if ( w->oulTargetVROverlay && !cv_vr_show_forwarded_overlays )
+				continue;
+			if ( w->isSteamStreamingClientVideo )
+				continue;
+			if ( bSteamControlled && !( win_has_game_id( w ) || window_is_steam( w ) || w->isSteamStreamingClient ) )
+				continue;
+			if ( w->xwayland().a.map_state == IsViewable && w->xwayland().a.c_class == InputOutput &&
+				 ( w->opacity > TRANSLUCENT || w->isSteamStreamingClient ) )
+			{
+				commit_t *pCommit = get_window_last_done_commit_peek( w );
+				if ( pCommit && ColorspaceIsHDR( pCommit->colorspace() ) )
+					return true;
+			}
+		}
+	}
+
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+	{
+		if ( win->isSysTrayIcon || win->isOverlay || win->isExternalOverlay )
+			continue;
+		commit_t *pCommit = get_window_last_done_commit_peek( win.get() );
+		if ( pCommit && ColorspaceIsHDR( pCommit->colorspace() ) )
+			return true;
+	}
+
+	return false;
+}
+
 static std::vector< steamcompmgr_win_t* > GetGlobalPossibleFocusWindows()
 {
 	std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows;
@@ -7142,18 +7182,27 @@ damage_win(xwayland_ctx_t *ctx, XDamageNotifyEvent *de)
 		bCareAboutWindow = false;
 	}
 
-	// First damage event we get, compute focus; we only want to focus damaged
-	// windows to have meaningful frames.
-	/// FIXME APPID FOCUS STRATERGY FOR 
-	if (bHasAppID && bCareAboutWindow && w->xwayland().damage_sequence == 0)
-		MakeFocusDirty();
+	const unsigned long prev_damage_seq = w->xwayland().damage_sequence;
+	w->xwayland().damage_sequence = ++damageSequence;
 
-	w->xwayland().damage_sequence = damageSequence++;
-
-	// If we just passed the focused window, we might be eliglible to take over
-	if ( focus && focus != w && bHasAppID && bCareAboutWindow &&
-		w->xwayland().damage_sequence > focus->xwayland().damage_sequence)
-		MakeFocusDirty();
+	if ( bHasAppID && bCareAboutWindow )
+	{
+		// First damage event we get, compute focus; we only want to focus damaged
+		// windows to have meaningful frames.
+		if ( prev_damage_seq == 0 )
+		{
+			MakeFocusDirty();
+		}
+		else if ( focus && focus != w &&
+				  focus->type == steamcompmgr_win_type_t::XWAYLAND &&
+				  win_has_game_id( w ) &&
+				  w->xwayland().map_sequence == focus->xwayland().map_sequence &&
+				  prev_damage_seq <= focus->xwayland().damage_sequence )
+		{
+			// We just passed the focused window on the damage_sequence tiebreaker.
+			MakeFocusDirty();
+		}
+	}
 
 	// Josh: This will sometimes cause a BadDamage error.
 	// I looked around at different compositors to see what
@@ -8671,6 +8720,7 @@ void logind_sleep_stop();
 static void
 steamcompmgr_exit(void)
 {
+	ShutdownCommitEventFdPool();
 	g_ImageWaiter.Shutdown();
 
 #if HAVE_SYSTEMD
@@ -8977,7 +9027,14 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 // TODO: Merge these two functions.
 void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+	static std::vector< CommitDoneEntry_t > pending_commits;
+	pending_commits.clear();
+	{
+		std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+		pending_commits.swap( ctx->doneCommits->listCommitsDone );
+	}
+	if ( pending_commits.empty() )
+		return;
 
 	// commits that were not ready to be presented based on their display timing.
 	static std::vector< CommitDoneEntry_t > commits_before_their_time;
@@ -8992,7 +9049,7 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : ctx->doneCommits->listCommitsDone )
+	for ( auto& entry : pending_commits )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for ( steamcompmgr_win_t *w = ctx->list; w; w = w->xwayland().next )
@@ -9023,12 +9080,34 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 			fifo_win_seqs.insert(entry.winSeq);
 	}
 
-	ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
+	if ( !commits_before_their_time.empty() )
+	{
+		std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+		if ( ctx->doneCommits->listCommitsDone.empty() )
+		{
+			ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
+		}
+		else
+		{
+			commits_before_their_time.insert(
+				commits_before_their_time.end(),
+				ctx->doneCommits->listCommitsDone.begin(),
+				ctx->doneCommits->listCommitsDone.end() );
+			ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
+		}
+	}
 }
 
 void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+	static std::vector< CommitDoneEntry_t > pending_commits;
+	pending_commits.clear();
+	{
+		std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+		pending_commits.swap( g_steamcompmgr_xdg_done_commits->listCommitsDone );
+	}
+	if ( pending_commits.empty() )
+		return;
 
 	// commits that were not ready to be presented based on their display timing.
 	static std::vector< CommitDoneEntry_t > commits_before_their_time;
@@ -9043,7 +9122,7 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : g_steamcompmgr_xdg_done_commits->listCommitsDone )
+	for ( auto& entry : pending_commits )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for (const auto& xdg_win : g_steamcompmgr_xdg_wins)
@@ -9074,7 +9153,22 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 			fifo_win_seqs.insert(entry.winSeq);
 	}
 
-	g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
+	if ( !commits_before_their_time.empty() )
+	{
+		std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+		if ( g_steamcompmgr_xdg_done_commits->listCommitsDone.empty() )
+		{
+			g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
+		}
+		else
+		{
+			commits_before_their_time.insert(
+				commits_before_their_time.end(),
+				g_steamcompmgr_xdg_done_commits->listCommitsDone.begin(),
+				g_steamcompmgr_xdg_done_commits->listCommitsDone.end() );
+			g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
+		}
+	}
 }
 
 gamescope::ConVar<bool> cv_mangoapp_use_output_timing{ "mangoapp_use_output_timing", true };
@@ -9503,8 +9597,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	bool bPreemptiveUpscale = bValidPreemptiveScale && newCommit->ShouldPreemptivelyUpscale( pUpscaleFocus->eUpscaleFilter, pUpscaleFocus->eUpscaleScaler );
 
 	bool bKnownReady = false;
-
-	std::pair<int32_t, bool> eventFd = gamescope::CAcquireTimelinePoint::k_InvalidEvent;
+	bool bArmedPooledTimeline = false;
 
 	if ( bPreemptiveUpscale )
 	{
@@ -9569,7 +9662,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 			};
 
 			// Manifest a new acquire timeline point with this inline work.
-			eventFd = gamescope::CAcquireTimelinePoint( pTempImage->pReleaseTimeline, ulNextReleasePoint ).CreateEventFd();
+			gamescope::CAcquireTimelinePoint upscalePoint( pTempImage->pReleaseTimeline, ulNextReleasePoint );
+			bArmedPooledTimeline = newCommit->ArmTimelineWait( upscalePoint, mango_nudge, uMangoMsgType, doneCommits, bKnownReady );
 
 			//xwm_log.infof( "Pre-emptively upscaling!" );
 		}
@@ -9588,7 +9682,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 		if ( newCommit->pAcquirePoint )
 		{
-			eventFd = newCommit->pAcquirePoint->CreateEventFd();
+			bArmedPooledTimeline = newCommit->ArmTimelineWait( *newCommit->pAcquirePoint, mango_nudge, uMangoMsgType, doneCommits, bKnownReady );
 		}
 	}
 
@@ -9600,31 +9694,32 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 			pBackendFb->SetBuffer( buf );
 	}
 
-	if ( eventFd != gamescope::CAcquireTimelinePoint::k_InvalidEvent )
+	gpuvis_trace_printf( "pushing wait for commit %lu win %lx", newCommit->commitID, w->type == steamcompmgr_win_type_t::XWAYLAND ? w->xwayland().id : 0 );
+	if ( bArmedPooledTimeline )
 	{
-		fence = eventFd.first;
-		bKnownReady = eventFd.second;
-	}
-	else if ( oTextureSeqNo )
-	{
-		vulkan_wait( *oTextureSeqNo, true );
-		bKnownReady = true;
+		if ( bKnownReady )
+			newCommit->Signal();
 	}
 	else
 	{
-		struct wlr_dmabuf_attributes dmabuf = {0};
-		if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+		if ( oTextureSeqNo )
 		{
-			fence = dup( dmabuf.fd[0] );
+			vulkan_wait( *oTextureSeqNo, true );
+			bKnownReady = true;
 		}
 		else
 		{
-			fence = newCommit->vulkanTex->memoryFence();
+			struct wlr_dmabuf_attributes dmabuf = {0};
+			if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+			{
+				fence = dup( dmabuf.fd[0] );
+			}
+			else
+			{
+				fence = newCommit->vulkanTex->memoryFence();
+			}
 		}
-	}
 
-	gpuvis_trace_printf( "pushing wait for commit %lu win %lx", newCommit->commitID, w->type == steamcompmgr_win_type_t::XWAYLAND ? w->xwayland().id : 0 );
-	{
 		newCommit->SetFence( fence, mango_nudge, uMangoMsgType, doneCommits );
 		if ( bKnownReady )
 			newCommit->Signal();
@@ -9792,6 +9887,7 @@ void xwayland_ctx_t::Dispatch()
 
 	MouseCursor *cursor = ctx->cursor.get();
 	bool bSetFocus = false;
+	bool bDispatchedAny = false;
 
 	while (XPending(ctx->dpy))
 	{
@@ -9802,6 +9898,7 @@ void xwayland_ctx_t::Dispatch()
 			xwm_log.errorf("XNextEvent failed");
 			break;
 		}
+		bDispatchedAny = true;
 		if (debugEvents)
 		{
 			gpuvis_trace_printf("event %d", ev.type);
@@ -9817,7 +9914,7 @@ void xwayland_ctx_t::Dispatch()
 				break;
 			case DestroyNotify:
 			{
-				steamcompmgr_win_t * w = find_win(ctx, ev.xdestroywindow.window);
+				steamcompmgr_win_t * w = find_win(ctx, ev.xdestroywindow.window, false);
 
 				if (w && w->xwayland().id == ev.xdestroywindow.window)
 					destroy_win(ctx, ev.xdestroywindow.window, true, true);
@@ -9825,7 +9922,7 @@ void xwayland_ctx_t::Dispatch()
 			}
 			case MapNotify:
 			{
-				steamcompmgr_win_t * w = find_win(ctx, ev.xmap.window);
+				steamcompmgr_win_t * w = find_win(ctx, ev.xmap.window, false);
 
 				if (w && w->xwayland().id == ev.xmap.window)
 				{
@@ -9837,7 +9934,7 @@ void xwayland_ctx_t::Dispatch()
 			}
 			case UnmapNotify:
 			{
-				steamcompmgr_win_t * w = find_win(ctx, ev.xunmap.window);
+				steamcompmgr_win_t * w = find_win(ctx, ev.xunmap.window, false);
 
 				if (w && w->xwayland().id == ev.xunmap.window)
 					unmap_win(ctx, ev.xunmap.window, true);
@@ -9886,7 +9983,7 @@ void xwayland_ctx_t::Dispatch()
 					add_win(ctx, ev.xreparent.window, 0, ev.xreparent.serial);
 				else
 				{
-					steamcompmgr_win_t * w = find_win(ctx, ev.xreparent.window);
+					steamcompmgr_win_t * w = find_win(ctx, ev.xreparent.window, false);
 
 					if (w && w->xwayland().id == ev.xreparent.window)
 					{
@@ -9960,7 +10057,6 @@ void xwayland_ctx_t::Dispatch()
 				}
 				break;
 		}
-		XFlush(ctx->dpy);
 	}
 
 	if ( bSetFocus && ctx->currentKeyboardFocusWindow != None )
@@ -9968,7 +10064,11 @@ void xwayland_ctx_t::Dispatch()
 		// A subwindow reverts to its parent so it can't strand focus on None.
 		bool bToplevel = find_win( ctx, ctx->currentKeyboardFocusWindow, false ) != nullptr;
 		XSetInputFocus(ctx->dpy, ctx->currentKeyboardFocusWindow, bToplevel ? RevertToNone : RevertToParent, CurrentTime);
+		bDispatchedAny = true;
 	}
+
+	if ( bDispatchedAny )
+		XFlush(ctx->dpy);
 }
 
 struct rgba_t
@@ -11219,7 +11319,9 @@ steamcompmgr_main(int argc, char **argv)
 			}
 		}
 
-		g_SteamCompMgrWaiter.PollEvents();
+		const int nPolledEvents = g_SteamCompMgrWaiter.PollEvents();
+		if ( nPolledEvents == 1 && GetVBlankTimer().ConsumePreWake() && g_bRun )
+			continue;
 
 		apply_wayland_selection();
 
@@ -11451,16 +11553,7 @@ steamcompmgr_main(int argc, char **argv)
 				// Track any live window, not just the focused one, so browsing the
 				// Steam UI over a running HDR game does not bounce the panel through
 				// a modeset on every focus change.
-				bOutputHDRActive = false;
-				for ( steamcompmgr_win_t *pWin : GetGlobalPossibleFocusWindows() )
-				{
-					commit_t *pCommit = get_window_last_done_commit_peek( pWin );
-					if ( pCommit && ColorspaceIsHDR( pCommit->colorspace() ) )
-					{
-						bOutputHDRActive = true;
-						break;
-					}
-				}
+				bOutputHDRActive = HasAnyHDRPossibleFocusWindow();
 			}
 			if ( bOutputHDRActive != g_bOutputHDREnabled )
 				xwm_log.infof( "HDR output %s%s", bOutputHDRActive ? "enabled" : "disabled", bContentDriven ? " (hdr_content_driven)" : "" );

@@ -8,7 +8,9 @@
 #include <sys/timerfd.h>
 
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "log.hpp"
 
@@ -413,6 +415,29 @@ namespace gamescope
                     m_RemovedWaitables.clear();
                 }
             }
+
+            {
+                std::unique_lock lock( m_RemovedPersistentWaitablesMutex );
+                m_RemovedPersistentWaitables.clear();
+            }
+        }
+
+        bool AddPersistentWaitable( IWaitable *pWaitable, uint32_t nEvents = EPOLLIN | EPOLLHUP )
+        {
+            return CWaiter<MaxEvents>::AddWaitable( pWaitable, nEvents );
+        }
+
+        void RemovePersistentWaitable( std::shared_ptr<IWaitable> pWaitable )
+        {
+            if ( !pWaitable )
+                return;
+
+            {
+                std::unique_lock lock( m_RemovedPersistentWaitablesMutex );
+                m_RemovedPersistentWaitables.emplace_back( pWaitable );
+            }
+
+            CWaiter<MaxEvents>::RemoveWaitable( pWaitable.get() );
         }
 
         bool AddWaitable( WaitableType pWaitable, uint32_t nEvents = EPOLLIN | EPOLLHUP )
@@ -465,6 +490,12 @@ namespace gamescope
                         std::erase( m_AddedWaitables, pRemoved );
                     m_RemovedWaitables.clear();
                 }
+
+                {
+                    std::unique_lock lock( m_RemovedPersistentWaitablesMutex );
+                    if ( !m_RemovedPersistentWaitables.empty() )
+                        m_RemovedPersistentWaitables.clear();
+                }
             }
         }
     private:
@@ -484,6 +515,9 @@ namespace gamescope
 
         std::mutex m_RemovedWaitablesMutex;        
         std::vector<WaitableType> m_RemovedWaitables;
+
+        std::mutex m_RemovedPersistentWaitablesMutex;
+        std::vector<std::shared_ptr<IWaitable>> m_RemovedPersistentWaitables;
     };
 
 

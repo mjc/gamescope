@@ -8,6 +8,13 @@
 
 class CVulkanTexture;
 
+namespace gamescope
+{
+	class CPooledEventFd;
+}
+
+void ShutdownCommitEventFdPool();
+
 struct UpscaledTexture_t
 {
 	GamescopeUpscaleFilter eFilter{};
@@ -36,6 +43,9 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 	// Returns true if we had a fence that was closed.
 	bool CloseFenceInternal();
 	void SetFence( int nFence, bool bMangoNudge, uint32_t uMangoMsgType, const std::shared_ptr<CommitDoneList_t> &pDoneCommits );
+	bool ArmTimelineWait( const gamescope::CAcquireTimelinePoint &point, bool bMangoNudge, uint32_t uMangoMsgType, const std::shared_ptr<CommitDoneList_t> &pDoneCommits, bool &bOutKnownReady );
+	void OnPooledFenceSignalled( gamescope::CPooledEventFd *pSlot );
+	void OnPooledFenceHangUp( gamescope::CPooledEventFd *pSlot );
 
 	bool ShouldPreemptivelyUpscale( GamescopeUpscaleFilter eFilter, GamescopeUpscaleScaler eScaler );
 
@@ -83,6 +93,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 
 	std::mutex m_WaitableCommitStateMutex;
 	int m_nCommitFence = -1;
+	std::shared_ptr<gamescope::CPooledEventFd> m_pPooledEventFd;
 	bool m_bMangoNudge = false;
 	// Typed mangoapp stream to nudge, 0 for none, never the legacy type.
 	uint32_t m_uMangoMsgType = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <utility>
 #include "Utils/VBlankSchedule.h"
 #include "waitable.h"
 
@@ -45,6 +46,7 @@ namespace gamescope
         void Reschedule();
 
         std::optional<VBlankTime> ProcessVBlank();
+        bool ConsumePreWake() { return std::exchange( m_bLastPollWasPreWake, false ); }
         void MarkVBlank( uint64_t ulNanos, bool bReArmTimer );
 
         bool WasCompositing() const;
@@ -79,6 +81,7 @@ namespace gamescope
         VBlankScheduleTime m_LastVBlankSchedule{};
         // The timerfd is armed for the pre-wake ahead of m_TimerFDSchedule.
         bool m_bPreWake = false;
+        bool m_bLastPollWasPreWake = false;
         // When the timerfd is armed to fire.
         uint64_t m_ulTimerFDArmedPoint = 0;
         // How far ahead of a fixed refresh wakeup to leave deep idle.

@@ -328,6 +328,8 @@ namespace gamescope
 
 	void CVBlankTimer::OnPollIn()
 	{
+		m_bLastPollWasPreWake = false;
+
 		if ( UsingTimerFD() )
 		{
 			std::unique_lock lock( m_ScheduleMutex );
@@ -341,6 +343,7 @@ namespace gamescope
 			{
 				m_ulTimerFDArmedPoint = m_TimerFDSchedule.ulScheduledWakeupPoint;
 				ITimerWaitable::ArmTimer( m_ulTimerFDArmedPoint );
+				m_bLastPollWasPreWake = true;
 				return;
 			}
 

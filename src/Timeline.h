@@ -76,6 +76,9 @@ namespace gamescope
 
         bool Wait( int64_t lTimeout = std::numeric_limits<int64_t>::max() );
 
+        // Returns 1 if already signalled, 0 if not yet signalled, -1 on error.
+        int32_t QuerySignalled() const;
+        bool BindEventFd( int32_t nEventFd ) const;
         std::pair<int32_t, bool> CreateEventFd();
     private:
 
