@@ -364,8 +364,16 @@ void gamescope_xwayland_server_t::xwayland_ready_callback(struct wl_listener *li
 
 static void bump_input_counter()
 {
-	inputCounter++;
-	nudge_steamcompmgr();
+	inputCounter.fetch_add( 1, std::memory_order_relaxed );
+
+	static std::atomic<uint64_t> s_ulLastInputNudgeTime = { 0 };
+	const uint64_t ulNow = get_time_in_nanos();
+	uint64_t ulLast = s_ulLastInputNudgeTime.load( std::memory_order_relaxed );
+	if ( ulLast == 0 || ulNow - ulLast >= 100'000'000ul )
+	{
+		if ( s_ulLastInputNudgeTime.compare_exchange_strong( ulLast, ulNow, std::memory_order_relaxed ) )
+			nudge_steamcompmgr();
+	}
 }
 
 static void wlserver_handle_modifiers(struct wl_listener *listener, void *data)
@@ -442,7 +450,7 @@ static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *d
 
 	wlserver.physical_cursor_move = true;
 
-	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
+	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec, false);
 }
 
 void wlserver_open_steam_menu( bool qam )
@@ -702,6 +710,36 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
 	return reinterpret_cast<wlserver_wl_surface_info *>(wlr_surf->data);
 }
 
+struct wlserver_child_surface_tracker {
+	struct wl_listener destroy;
+};
+
+static void handle_child_surface_destroy( struct wl_listener *listener, void *data )
+{
+	wlserver_child_surface_tracker *tracker = wl_container_of( listener, tracker, destroy );
+	wl_list_remove( &tracker->destroy.link );
+	wlserver.nActiveSubsurfacesAndPopups.fetch_sub( 1, std::memory_order_acq_rel );
+	delete tracker;
+}
+
+static void handle_wl_surface_new_subsurface( struct wl_listener *listener, void *data )
+{
+	struct wlr_subsurface *sub = (struct wlr_subsurface *)data;
+	auto *tracker = new wlserver_child_surface_tracker;
+	tracker->destroy.notify = handle_child_surface_destroy;
+	wl_signal_add( &sub->events.destroy, &tracker->destroy );
+	wlserver.nActiveSubsurfacesAndPopups.fetch_add( 1, std::memory_order_acq_rel );
+}
+
+static void xdg_popup_new( struct wl_listener *listener, void *data )
+{
+	struct wlr_xdg_popup *popup = (struct wlr_xdg_popup *)data;
+	auto *tracker = new wlserver_child_surface_tracker;
+	tracker->destroy.notify = handle_child_surface_destroy;
+	wl_signal_add( &popup->events.destroy, &tracker->destroy );
+	wlserver.nActiveSubsurfacesAndPopups.fetch_add( 1, std::memory_order_acq_rel );
+}
+
 static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, commit );
@@ -843,6 +881,7 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		wl_resource_set_user_data( pSwapchain, nullptr );
 	}
 
+	wl_list_remove( &surf->new_subsurface.link );
 	wl_list_remove( &surf->commit.link );
 	wl_list_remove( &surf->destroy.link );
 
@@ -862,6 +901,9 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 
 	wl_surface_info->commit.notify = handle_wl_surface_commit;
 	wl_signal_add( &wlr_surf->events.commit, &wl_surface_info->commit );
+
+	wl_surface_info->new_subsurface.notify = handle_wl_surface_new_subsurface;
+	wl_signal_add( &wlr_surf->events.new_subsurface, &wl_surface_info->new_subsurface );
 
 	wlr_surf->data = wl_surface_info;
 
@@ -3013,6 +3055,8 @@ static bool wlserver_create( void ) {
 	}
 	wlserver.new_xdg_toplevel.notify = xdg_toplevel_new;
 	wl_signal_add(&wlserver.xdg_shell->events.new_toplevel, &wlserver.new_xdg_toplevel);
+	wlserver.new_xdg_popup.notify = xdg_popup_new;
+	wl_signal_add(&wlserver.xdg_shell->events.new_popup, &wlserver.new_xdg_popup);
 
 	wlserver.layer_shell_v1 = wlr_layer_shell_v1_create(wlserver.display, 4);
 	if (!wlserver.layer_shell_v1)
@@ -3188,6 +3232,7 @@ void wlserver_run(void)
 		wl_list_remove( &new_input_listener.link );
 		wl_list_remove( &wlserver.new_pointer_constraint.link );
 		wl_list_remove( &wlserver.new_xdg_toplevel.link );
+		wl_list_remove( &wlserver.new_xdg_popup.link );
 		wl_list_remove( &wlserver.new_layer_shell_surface.link );
 		wl_list_remove( &s_RequestSetSelectionListener.link );
 		wl_list_remove( &s_RequestSetCursorListener.link );
@@ -3424,7 +3469,8 @@ void wlserver_oncursorevent()
 
 	if ( !wlserver.bCursorHidden && wlserver.bCursorHasImage )
 	{
-		hasCursorRepaint = true;
+		if ( !hasCursorRepaint.exchange( true, std::memory_order_acq_rel ) )
+			nudge_steamcompmgr();
 	}
 }
 
@@ -4000,7 +4046,7 @@ static bool wlserver_apply_constraint( double *dx, double *dy )
 	return true;
 }
 
-void wlserver_mousemotion( double dx, double dy, uint32_t time )
+void wlserver_mousemotion( double dx, double dy, uint32_t time, bool bSendFrame )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -4011,7 +4057,8 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 
 	if ( !wlserver_apply_constraint( &dx, &dy ) )
 	{
-		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+		if ( bSendFrame )
+			wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 		return;
 	}
 
@@ -4036,7 +4083,8 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
 		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	if ( bSendFrame )
+		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )

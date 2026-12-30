@@ -68,6 +68,7 @@ struct wlserver_wl_surface_info
 	struct wlr_surface *wlr = nullptr;
 	struct wl_listener commit;
 	struct wl_listener destroy;
+	struct wl_listener new_subsurface;
 
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback = {};
 	std::optional<VkPresentModeKHR> oCurrentPresentMode;

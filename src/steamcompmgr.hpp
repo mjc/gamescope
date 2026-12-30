@@ -84,6 +84,12 @@ public:
 	}
 
 	void UpdatePosition();
+	void SetPosition( int x, int y, bool bConstrained )
+	{
+		m_x = x;
+		m_y = y;
+		m_bConstrained = bConstrained;
+	}
 
 	bool isHidden() { return wlserver.bCursorHidden || m_imageEmpty; }
 	bool imageEmpty() const { return m_imageEmpty; }
@@ -133,7 +139,7 @@ extern GamescopeUpscaleFilter g_eActiveUpscaler;
 extern GamescopeUpscaleFilter g_eWantedUpscaler;
 extern int g_nActiveUpscaleSharpness;
 
-extern uint32_t inputCounter;
+extern std::atomic<uint32_t> inputCounter;
 extern uint64_t g_lastWinSeq;
 
 void nudge_steamcompmgr( void );

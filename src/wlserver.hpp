@@ -226,8 +226,10 @@ struct wlserver_t {
 	struct wlr_relative_pointer_manager_v1 *relative_pointer_manager;
 	struct wlr_pointer_constraints_v1 *constraints;
 	struct wl_listener new_xdg_toplevel;
+	struct wl_listener new_xdg_popup;
 	struct wl_listener new_layer_shell_surface;
 	struct wl_listener new_pointer_constraint;
+	std::atomic<uint32_t> nActiveSubsurfacesAndPopups = { 0 };
 	std::vector<std::shared_ptr<steamcompmgr_win_t>> xdg_wins;
 	std::atomic<bool> xdg_dirty;
 	std::mutex xdg_commit_lock;
@@ -319,7 +321,7 @@ struct ClientCursorImage_t
 // Both may be called from any thread. Serial 0 means use XFixes.
 uint64_t wlserver_client_cursor_serial();
 ClientCursorImage_t wlserver_client_cursor_image();
-void wlserver_mousemotion( double x, double y, uint32_t time );
+void wlserver_mousemotion( double x, double y, uint32_t time, bool bSendFrame = true );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
 void wlserver_mousebutton( int button, bool press, uint32_t time );

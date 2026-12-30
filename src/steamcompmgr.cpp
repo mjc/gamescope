@@ -1129,7 +1129,7 @@ float			focusedWindowScaleY = 1.0f;
 float			focusedWindowOffsetX = 0.0f;
 float			focusedWindowOffsetY = 0.0f;
 
-uint32_t		inputCounter;
+std::atomic<uint32_t> inputCounter = { 0 };
 uint32_t		lastPublishedInputCounter;
 
 std::atomic<bool> hasRepaint = false;
@@ -2965,7 +2965,8 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 
 	// Subsurfaces and popups are painted here instead of paint_all so their
 	// layers are drawn above the base plane they belong to.
-	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit )
+	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit &&
+		 wlserver.nActiveSubsurfacesAndPopups.load( std::memory_order_acquire ) > 0 )
 	{
 		struct wlr_surface *rootSurface = lastCommit->surf;
 		if ( rootSurface )
@@ -11253,13 +11254,22 @@ steamcompmgr_main(int argc, char **argv)
 
 		bool flush_root = false;
 
-		if ( inputCounter != lastPublishedInputCounter )
 		{
-			XChangeProperty( root_ctx->dpy, root_ctx->root, root_ctx->atoms.gamescopeInputCounterAtom, XA_CARDINAL, 32, PropModeReplace,
-							 (unsigned char *)&inputCounter, 1 );
+			static uint64_t s_ulLastInputCounterPublishTime = 0;
+			const uint32_t currentInputCounter = inputCounter.load( std::memory_order_relaxed );
+			if ( currentInputCounter != lastPublishedInputCounter )
+			{
+				const uint64_t ulNow = get_time_in_nanos();
+				if ( s_ulLastInputCounterPublishTime == 0 || ulNow - s_ulLastInputCounterPublishTime >= 100'000'000ul )
+				{
+					XChangeProperty( root_ctx->dpy, root_ctx->root, root_ctx->atoms.gamescopeInputCounterAtom, XA_CARDINAL, 32, PropModeReplace,
+									 (unsigned char *)&currentInputCounter, 1 );
 
-			lastPublishedInputCounter = inputCounter;
-			flush_root = true;
+					lastPublishedInputCounter = currentInputCounter;
+					s_ulLastInputCounterPublishTime = ulNow;
+					flush_root = true;
+				}
+			}
 		}
 
 		if ( const bool bFSRActive = g_eActiveUpscaler == GamescopeUpscaleFilter::FSR; bFSRActive != g_bWasFSRActive )
@@ -11648,9 +11658,33 @@ steamcompmgr_main(int argc, char **argv)
 		// actually show a window if it wasn't visible, but we could! And that is the first
 		// opportunity it had. It's confusing but we need this for forward progress.
 
+		struct CursorSample_t
+		{
+			int x = 0;
+			int y = 0;
+			bool constrained = false;
+		};
+		auto sampleCursorLocked = []( CursorSample_t &sample )
+		{
+			struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+			sample.constrained = !!pConstraint;
+			if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+			{
+				sample.x = pConstraint->current.cursor_hint.x;
+				sample.y = pConstraint->current.cursor_hint.y;
+			}
+			else
+			{
+				sample.x = wlserver.mouse_surface_cursorx;
+				sample.y = wlserver.mouse_surface_cursory;
+			}
+		};
+		CursorSample_t vblankCursorSample{};
+		bool bHaveVBlankCursorSample = false;
+
 		if ( vblank )
 		{
-			// One wait a vblank covers every window's frame callbacks and feedback.
+			// One wait a vblank covers every window's frame callbacks, feedback, and cursor state.
 			wlserver_emit_and_wait( [&]
 			{
 				gamescope_xwayland_server_t *server = NULL;
@@ -11680,7 +11714,10 @@ steamcompmgr_main(int argc, char **argv)
 
 				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
 					handle_presented_xwayland( server->ctx.get() );
+
+				sampleCursorLocked( vblankCursorSample );
 			} );
+			bHaveVBlankCursorSample = true;
 		}
 
 		//
@@ -11734,6 +11771,7 @@ steamcompmgr_main(int argc, char **argv)
 		// Handles if we got a commit for the window we want to focus
 		// to switch to it for painting (outdatedInteractiveFocus)
 		// Doesn't realllly matter but avoids an extra frame of being on the wrong window.
+		bool bFocusChangedAfterVBlankSample = false;
 		for ( auto &iter : g_VirtualConnectorFocuses )
 		{
 			global_focus_t *pFocus = &iter.second;
@@ -11741,7 +11779,13 @@ steamcompmgr_main(int argc, char **argv)
 			{
 				determine_and_apply_focus( pFocus );
 				hasRepaint = true;
+				bFocusChangedAfterVBlankSample = true;
 			}
+		}
+
+		if ( vblank && bFocusChangedAfterVBlankSample )
+		{
+			wlserver_emit_and_wait( [&] { sampleCursorLocked( vblankCursorSample ); } );
 		}
 
 		if ( g_bPendingFocusInfo.exchange( false ) )
@@ -11787,7 +11831,12 @@ steamcompmgr_main(int argc, char **argv)
 			if ( vblank )
 			{
 				if ( pPaintFocus->cursor )
-					pPaintFocus->cursor->UpdatePosition();
+				{
+					if ( bHaveVBlankCursorSample )
+						pPaintFocus->cursor->SetPosition( vblankCursorSample.x, vblankCursorSample.y, vblankCursorSample.constrained );
+					else
+						pPaintFocus->cursor->UpdatePosition();
+				}
 			}
 
 			if ( pPaintFocus->GetNestedHints() && !g_bForceRelativeMouse )
